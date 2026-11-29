@@ -95,9 +95,10 @@
       "check": "file_contains",
       "params": {
         "file": "src/finguard/api/server.py",
-        "pattern": "Secure"
+        "pattern": "HttpOnly; SameSite=Strict%s"
       },
-      "basis": "[4]"
+      "basis": "[4]",
+      "note": "评审修正：模式取 Set-Cookie 模板的代码级特征（含 %s 拼接位），不再是裸词 Secure——文档字符串里的「Secure」不算实现"
     },
     {
       "id": "G8-11",
@@ -106,9 +107,10 @@
       "check": "file_contains",
       "params": {
         "file": "src/finguard/api/__main__.py",
-        "pattern": "拒绝启动"
+        "pattern": "(?=[\\s\\S]*startup_block_reason\\(env_name)(?=[\\s\\S]*identity is None or not require_auth)"
       },
-      "basis": "[4]"
+      "basis": "[4]",
+      "note": "评审修正：双前瞻——既要有闸门调用点（不是只有函数定义），也要有 prod 身份/鉴权检查；「拒绝启动」四个字出现在注释里不算数"
     },
     {
       "id": "G8-12",
@@ -201,7 +203,7 @@
       "requirement": "P-11 staging 演练记录含 image_digest",
       "check": "manual",
       "basis": "[4]",
-      "note": "需 staging 部署 / 回滚记录补 image_digest（当前本机记录只有 tag）"
+      "note": "机器侧已就绪（评审 9.4：deploy.py 记录 image_digest 字段）；仍缺 staging 演练这一外部证据，故维持「未评测」"
     }
   ]
 }

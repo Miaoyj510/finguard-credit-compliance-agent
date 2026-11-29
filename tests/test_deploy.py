@@ -82,6 +82,15 @@ class TestDeployRecords(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="finguard-deploy-")
         self.path = os.path.join(self.tmp, "deploy_log.jsonl")
 
+    def test_image_digest_在记录白名单内(self):
+        """Runbook §5 承诺记录 image_digest、G8-19 以此为机器侧前提：
+        同一 tag 先后指向两个镜像时，P-11 幂等必须有可比对象。"""
+        rec = deploy._record(self.tmp, "dev", "up", "v1", True,
+                             extra={"changed": True,
+                                    "image_digest": "sha256:demo"})
+        self.assertEqual(rec.get("image_digest"), "sha256:demo")
+        self.assertTrue(hasattr(deploy, "image_digest"))
+
     def test_记录追加写且可读回(self):
         deploy.append_record(self.path, {"env": "dev", "action": "up", "ok": True,
                                          "tag": "dev"})
