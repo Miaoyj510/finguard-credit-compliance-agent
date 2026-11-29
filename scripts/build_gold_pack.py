@@ -35,6 +35,28 @@ def rules_fingerprint(rules) -> str:
     return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+def _registry_guard(batch_seed, batch_count, head_seed=0, head_count=0,
+                    registry_path=None):
+    """批次与头段区间都不得与**已登记批次**重叠（评审 9.6 修正）。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from build_gold_batch import check_seed_free, load_registry
+    registry = load_registry(registry_path) if registry_path else load_registry()
+    check_seed_free(batch_seed, batch_count, registry)
+    if head_count:
+        check_seed_free(head_seed, head_count, registry)
+
+
+def _registry_register(prefix, seed, count, registry_path=None):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from build_gold_batch import SEED_REGISTRY, load_registry, save_registry
+    path = registry_path or SEED_REGISTRY
+    registry = load_registry(path)
+    registry.setdefault("used", []).append({
+        "prefix": prefix, "seed": seed, "count": count,
+        "generated_at": datetime.now().isoformat(timespec="seconds")})
+    save_registry(registry, path)
+
+
 def main() -> int:
     for _stream in ("stdout", "stderr"):   # Windows GBK 控制台下中文报错会乱码/炸（同 run_eval.py）
         try:
@@ -53,7 +75,17 @@ def main() -> int:
     ap.add_argument(
         "--replace-reason", default="",
         help="头段替换的原因（写进 manifest，须可审计）")
+    ap.add_argument("--registry", default=None,
+                    help="seed 区间登记表路径（默认 data/gold/seed_registry.json）")
+    ap.add_argument("--repro", action="store_true",
+                    help="复现模式：跳过全局登记检查与登记——用于**审计重放**"
+                         "（按登记命令重新生成对字节），不得用作新批次发布")
     args = ap.parse_args()
+
+    # 全局 seed 区间检查（评审 9.6 修正）：新批次不允许踩已登记区间；
+    # --repro 明确豁免（复现不是发布）
+    if not args.repro:
+        _registry_guard(args.seed, args.count, registry_path=args.registry)
 
     rules = sorted(CREDIT_RULES, key=lambda r: (r.rule_id, r.version))
     cases = list(generate_cases(rules, count=args.count, seed=args.seed,
@@ -87,6 +119,13 @@ def main() -> int:
                 "会生成内容相同的案件，盲性不成立（协议 §7）"
                 % (head_seed, head_seed + head_count - 1,
                    args.seed, args.seed + args.count - 1))
+        # 跨批次也要查全局登记表（评审 9.6 修正）：8.3 只查了「头段 vs 本批」，
+        # FG-C 的 seed 20261129 恰恰撞的是**历史批次** FG-G 的区间——
+        # 失盲处置换上来的是另一件旧题（B1-007）。
+        if not args.repro:
+            _registry_guard(args.seed, args.count,
+                            head_seed=head_seed, head_count=head_count,
+                            registry_path=args.registry)
         head_cases = list(generate_cases(rules, count=head_count, seed=head_seed,
                                          case_prefix=head_prefix))
         dropped = cases[:head_count]
@@ -136,7 +175,14 @@ def main() -> int:
     with io.open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2, sort_keys=True)
 
-    print("已生成 %d 件案件 -> %s" % (len(cases), args.out))
+    if not args.repro:
+        _registry_register(args.prefix, args.seed, args.count,
+                           registry_path=args.registry)
+        if replaced_head:
+            _registry_register(replaced_head["prefix"], replaced_head["seed"],
+                               replaced_head["count"], registry_path=args.registry)
+    print("已生成 %d 件案件 -> %s%s"
+          % (len(cases), args.out, "（复现模式，不登记）" if args.repro else ""))
     print("  materials.jsonl  任务包（裁判读这个）")
     print("  truth.jsonl      技术真值（系统比对读这个）")
     print("  manifest.json    指纹 %s" % manifest["rules_fingerprint"][:23])

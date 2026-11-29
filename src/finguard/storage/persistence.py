@@ -23,6 +23,7 @@ SQLite（**标准库自带**、零安装、零外部依赖）足以支撑"案件
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -83,7 +84,13 @@ CREATE TABLE IF NOT EXISTS chain_anchor (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
     seq        INTEGER NOT NULL,
     hash       TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- 链头证明（评审 9.5 修正）：HMAC(key, "anchor|seq|hash")。
+    -- 锚点此前是一行**谁都能改**的普通数据——拿到库权限的人截掉尾部后
+    -- 把锚点同步改成新链尾，截断检测就失效了，整条链还能重算成裸 sha256
+    -- 冒充「密钥启用前的旧链」。proof 让锚点本身也绑上密钥：没有密钥
+    -- 写不出合法 proof，改不动这个「链已 keyed」的事实声明。
+    proof      TEXT NOT NULL DEFAULT ''
 );
 
 -- 只追加从「约定」升级为「库级约束」（评审 9.0 修正）。
@@ -139,6 +146,33 @@ CREATE TABLE IF NOT EXISTS opinion_revisions (
     written_at  TEXT NOT NULL,
     PRIMARY KEY (case_id, opinion_id, revision)
 );
+
+-- 历史版本表本身也必须只追加（评审 9.5 修正）：events 有触发器而历史表没有，
+-- 「每一版都查得到」就能被一条 UPDATE 悄悄改掉——留痕的承诺死在它
+-- 最该被保护的地方。
+CREATE TRIGGER IF NOT EXISTS opinion_revisions_no_update
+BEFORE UPDATE ON opinion_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'opinion_revisions 只追加：UPDATE 被拒绝（评审 9.5）');
+END;
+
+CREATE TRIGGER IF NOT EXISTS opinion_revisions_no_delete
+BEFORE DELETE ON opinion_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'opinion_revisions 只追加：DELETE 被拒绝（评审 9.5）');
+END;
+
+CREATE TRIGGER IF NOT EXISTS dossier_layer_revisions_no_update
+BEFORE UPDATE ON dossier_layer_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'dossier_layer_revisions 只追加：UPDATE 被拒绝（评审 9.5）');
+END;
+
+CREATE TRIGGER IF NOT EXISTS dossier_layer_revisions_no_delete
+BEFORE DELETE ON dossier_layer_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'dossier_layer_revisions 只追加：DELETE 被拒绝（评审 9.5）');
+END;
 """
 
 
@@ -268,8 +302,17 @@ class Repository:
         prev_hash: str,
         digest: str,
         seq: int,
+        key: str = "",
     ) -> Event:
         body = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+        # 锚点证明：有密钥时对 "anchor|seq|hash" 做 HMAC——让「链头在哪」
+        # 这个事实也绑到密钥上（评审 9.5）。无密钥时 proof 为空（旧 sha256 链）。
+        proof = ""
+        if key:
+            proof = "anchor:" + hmac.new(
+                key.encode("utf-8"),
+                ("anchor|%d|%s" % (seq, digest)).encode("utf-8"),
+                hashlib.sha256).hexdigest()
         with self._conn:
             self._conn.execute(
                 "INSERT INTO events (seq, case_id, kind, at, payload, prev_hash, hash)"
@@ -278,20 +321,22 @@ class Repository:
             )
             # 链头锚点与事件**同一事务**——不存在「事件入了、锚点没动」的缝隙
             self._conn.execute(
-                "INSERT INTO chain_anchor (id, seq, hash, updated_at)"
-                " VALUES (1,?,?,?)"
+                "INSERT INTO chain_anchor (id, seq, hash, updated_at, proof)"
+                " VALUES (1,?,?,?,?)"
                 " ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,"
-                " hash=excluded.hash, updated_at=excluded.updated_at",
-                (seq, digest, at),
+                " hash=excluded.hash, updated_at=excluded.updated_at,"
+                " proof=excluded.proof",
+                (seq, digest, at, proof),
             )
         return Event(seq=seq, case_id=case_id, kind=kind, at=at,
                     payload=dict(payload), prev_hash=prev_hash, hash=digest)
 
     @_synchronized
     def load_anchor(self) -> Optional[Dict[str, Any]]:
-        """链头锚点（评审 9.0 修正：截断检测的比对基准）。"""
+        """链头锚点（评审 9.0 修正：截断检测的比对基准；9.5 起含链头证明）。"""
         row = self._conn.execute(
-            "SELECT seq, hash, updated_at FROM chain_anchor WHERE id = 1").fetchone()
+            "SELECT seq, hash, updated_at, proof FROM chain_anchor WHERE id = 1"
+        ).fetchone()
         return dict(row) if row is not None else None
 
     @_synchronized
@@ -322,11 +367,19 @@ class Repository:
     # ---------------- 卷宗 ----------------
     @_synchronized
     def save_dossier_layer(self, case_id: str, snapshot: LayerSnapshot) -> int:
-        """保存一层卷宗，**返回版本号**（同层再次写入 = 版本 +1，旧版进历史表）。"""
+        """保存一层卷宗，**返回版本号**。
+
+        同层再次写入且内容变了 = 改写：版本 +1、旧版进历史表；
+        **内容未变（content_hash 相同）不递增**——与 ``save_opinion`` 同一
+        口径（评审 9.5 裁决 · 确认问题 ③）。
+        """
         layer = snapshot.layer.value
         row = self._conn.execute(
-            "SELECT revision FROM dossier_layers WHERE case_id=? AND layer=?",
+            "SELECT revision, content_hash FROM dossier_layers"
+            " WHERE case_id=? AND layer=?",
             (case_id, layer)).fetchone()
+        if row is not None and row["content_hash"] == snapshot.content_hash:
+            return int(row["revision"])      # 幂等重存
         revision = (int(row["revision"]) + 1) if row is not None else 1
         body = json.dumps(dict(snapshot.payload), ensure_ascii=False, sort_keys=True)
         with self._conn:
@@ -389,14 +442,19 @@ class Repository:
         不做迁移的话，老库上保存意见会直接报「no such column: revision」。
         迁移只加列，不改数据、不删表。
         """
-        for table in ("opinions", "dossier_layers"):
+        for table, column, decl in (
+            ("opinions", "revision", "INTEGER NOT NULL DEFAULT 1"),
+            ("dossier_layers", "revision", "INTEGER NOT NULL DEFAULT 1"),
+            # 老库的锚点表可能没有 proof 列（评审 9.5 新增）——
+            # 不补的话 load_anchor / append_event 都会报 no such column
+            ("chain_anchor", "proof", "TEXT NOT NULL DEFAULT ''"),
+        ):
             columns = {row["name"] for row in
                        self._conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
-            if "revision" not in columns:
+            if column not in columns:
                 with self._conn:
                     self._conn.execute(
-                        "ALTER TABLE %s ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"
-                        % table)
+                        "ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
         # 老行的内容**补进历史表**——否则迁移后「旧稿」这一版就永远没了，
         # 等于把「整行覆盖不留痕」的老问题带进新库。
         with self._conn:
@@ -415,16 +473,24 @@ class Repository:
     def save_opinion(self, case_id: str, opinion: Any) -> int:
         """保存一条意见，**返回版本号**。
 
-        同一 ``opinion_id`` 再次保存 = 人工改写：版本号 +1，**旧版本进历史表**
-        （G8-16：此前是整行覆盖，旧内容不留痕）。
+        同一 ``opinion_id`` 再次保存且**内容变了** = 人工改写：版本号 +1，
+        **旧版本进历史表**（G8-16：此前是整行覆盖，旧内容不留痕）。
+
+        **内容没变不递增**（评审 9.5 裁决 · 确认问题 ③）：重试、双击、
+        回放补存都会原样再保存一次；若每次都 +1，版本号会变成噪声计数，
+        「这一条意见被改过 N 次」就不再可信。留痕的价值在于**只在真改写
+        时留**。
         """
         payload = opinion.to_dict() if hasattr(opinion, "to_dict") else dict(opinion)
         opinion_id = payload.get("opinion_id", "")
-        row = self._conn.execute(
-            "SELECT revision FROM opinions WHERE case_id=? AND opinion_id=?",
-            (case_id, opinion_id)).fetchone()
-        revision = (int(row["revision"]) + 1) if row is not None else 1
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        row = self._conn.execute(
+            "SELECT revision, payload FROM opinions"
+            " WHERE case_id=? AND opinion_id=?",
+            (case_id, opinion_id)).fetchone()
+        if row is not None and row["payload"] == body:
+            return int(row["revision"])      # 幂等重存：不写历史、不 bump
+        revision = (int(row["revision"]) + 1) if row is not None else 1
         moment = utc_now()
         with self._conn:
             self._conn.execute(
@@ -539,7 +605,8 @@ class SqliteEventLog:
         prev_hash = self._repo.last_hash()
         digest = compute_hash(seq, case_id, kind, moment, body, prev_hash,
                               key=self._chain_key)
-        return self._repo.append_event(case_id, kind, body, moment, prev_hash, digest, seq)
+        return self._repo.append_event(case_id, kind, body, moment, prev_hash,
+                                       digest, seq, key=self._chain_key)
 
     # ---------------- 读取 ----------------
     @_synchronized
@@ -573,6 +640,7 @@ class SqliteEventLog:
         use_key = self._chain_key if key is None else key
         prev = GENESIS_HASH
         events = self._repo.load_events()
+        saw_hmac = False
         for index, event in enumerate(events):
             if event.seq != index + 1:
                 return ChainVerification(
@@ -580,10 +648,19 @@ class SqliteEventLog:
                     "seq 不连续：期望 %d，实际 %d" % (index + 1, event.seq))
             if event.prev_hash != prev:
                 return ChainVerification(False, event.seq, "prev_hash 接不上：链在此处断裂")
-            if event.hash.startswith(HMAC_PREFIX) and not use_key:
+            is_hmac = event.hash.startswith(HMAC_PREFIX)
+            if is_hmac and not use_key:
                 return ChainVerification(
                     False, event.seq,
                     "该链使用链密钥（hmac-sha256）写入，但校验时未提供密钥——验不过")
+            # 算法降级检测（评审 9.5，与 event_log 同口径）：首条 hmac 行之后
+            # 不允许再出现裸 sha256 行——否则把 hmac 行重写成裸行即可绕过。
+            if saw_hmac and not is_hmac:
+                return ChainVerification(
+                    False, event.seq,
+                    "算法降级：seq %d 之前已有 hmac-sha256 行，此处却是裸 sha256 行"
+                    % event.seq)
+            saw_hmac = saw_hmac or is_hmac
             if not event.verify_self(use_key):
                 return ChainVerification(False, event.seq, "条目内容与哈希不符（内容被改动过）")
             prev = event.hash
@@ -599,4 +676,23 @@ class SqliteEventLog:
                     False, tail.seq,
                     "链尾与锚点不符：锚点在 seq %d，链尾在 seq %d——尾部被截"
                     % (anchor["seq"], tail.seq))
+            # 锚点证明校验（评审 9.5）：proof 在而密钥不在 → keyed 声明无法核验；
+            # proof 在且密钥在 → 必须对得上；hmac 行存在却无 proof → 锚点被清过。
+            proof = anchor.get("proof", "")
+            if proof and not use_key:
+                return ChainVerification(
+                    False, anchor["seq"],
+                    "锚点带链头证明（keyed 链），但校验未提供密钥——验不过")
+            if proof and use_key:
+                expect = "anchor:" + hmac.new(
+                    use_key.encode("utf-8"),
+                    ("anchor|%d|%s" % (anchor["seq"], anchor["hash"])).encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(proof, expect):
+                    return ChainVerification(
+                        False, anchor["seq"], "锚点证明与密钥不符——链头被改写")
+            if use_key and not proof and saw_hmac:
+                return ChainVerification(
+                    False, anchor["seq"],
+                    "链里有 hmac 行但锚点无证明——锚点被重置过（降级嫌疑）")
         return ChainVerification(True, None, "")

@@ -340,11 +340,15 @@ class TestSelfCompareGuard(unittest.TestCase):
 class TestReplaceHeadGuards(unittest.TestCase):
     """头段替换的三道闸（评审 8.3 修正）：原因必填、前缀不得撞、seed 区间不得叠。"""
 
-    def _run(self, *extra):
+    def _run(self, *extra, use_global_registry=False):
         tmp = tempfile.mkdtemp(prefix="gold-pack-")
         cmd = [sys.executable, os.path.join(ROOT, "scripts", "build_gold_pack.py"),
                "--out", tmp, "--count", "6", "--seed", "20261201",
                "--prefix", "FG-T", *extra]
+        if not use_global_registry:
+            # 测试用独立登记表——仓库那本已登记 FG-B（20261201×30），
+            # 与本测试号段故意重叠，用来验证全局拦截（见下方新断言）
+            cmd += ["--registry", os.path.join(tmp, "reg.json")]
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace")
         return proc, tmp
@@ -375,3 +379,51 @@ class TestReplaceHeadGuards(unittest.TestCase):
         self.assertEqual(head["reason"], "断言演练：留痕完整性")
         self.assertEqual(head["batch_seed_range"], [20261201, 20261206])
         self.assertEqual(head["replaced_batch"]["prefix"], "FG-T")
+
+
+class TestGlobalSeedRegistry(unittest.TestCase):
+    """跨批次 seed 拦截 + 复现模式（评审 9.6 修正，B1-007 的直接教训）。"""
+
+    def test_复用已登记seed段被拒_不加repro(self):
+        """FG-B 已登记 20261201×30；再发同段必须被拒——8.3 只查「头段 vs
+        本批」，拦不住 FG-C 撞 FG-G 那种**跨批次**重叠。"""
+        tmp = tempfile.mkdtemp(prefix="gold-pack-")
+        cmd = [sys.executable, os.path.join(ROOT, "scripts", "build_gold_pack.py"),
+               "--out", tmp, "--count", "30", "--seed", "20261201",
+               "--prefix", "FG-X"]     # 不带 --registry → 用仓库全局登记表
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        self.assertNotEqual(p.returncode, 0,
+                            "与已登记批次重叠的 seed 段竟然发出来了")
+        self.assertIn("重叠", p.stdout + p.stderr)
+
+    def test_repro模式可复现pack_b且逐字节一致(self):
+        """审计重放：按 GOLD_LABELING 登记命令加 --repro 重出 pack-b，
+        materials/truth 必须与入库内容**逐字节一致**——synth 的 schema
+        演进（如 trap 键）不得破坏存量批次的可复现性。"""
+        tmp = tempfile.mkdtemp(prefix="gold-repro-")
+        cmd = [sys.executable, os.path.join(ROOT, "scripts", "build_gold_pack.py"),
+               "--out", tmp, "--count", "30", "--seed", "20261201",
+               "--prefix", "FG-B",
+               "--replace-head", "FG-C:5:20261129",
+               "--replace-reason", "评审 9.6 复现回归", "--repro"]
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for fn in ("materials.jsonl", "truth.jsonl"):
+            a = io.open(os.path.join(ROOT, "data", "gold", "pack-b", fn),
+                        encoding="utf-8").read()
+            b = io.open(os.path.join(tmp, fn), encoding="utf-8").read()
+            self.assertEqual(
+                hashlib.sha256(a.encode("utf-8")).hexdigest(),
+                hashlib.sha256(b.encode("utf-8")).hexdigest(),
+                "%s 重放不一致——可复现链断了" % fn)
+        # 复现模式不得往全局登记表里写：FG-B/FG-C 的追溯登记只有评审那一条
+        reg = json.load(io.open(os.path.join(ROOT, "data", "gold",
+                                             "seed_registry.json"), encoding="utf-8"))
+        self.assertEqual(sum(1 for u in reg["used"] if u.get("prefix") == "FG-B"), 1)
+        self.assertEqual(sum(1 for u in reg["used"] if u.get("prefix") == "FG-C"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

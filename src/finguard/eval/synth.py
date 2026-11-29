@@ -185,7 +185,7 @@ class SynthCase:
 
     def ground_truth(self) -> Dict[str, Any]:
         """技术性真值（供系统输出比对，不含判断性标注）。"""
-        return {
+        truth = {
             "case_id": self.case_id,
             "seed": self.seed,
             "triple_key": {
@@ -197,9 +197,14 @@ class SynthCase:
             "rules": [r.to_dict() for r in self.rules],
             "coverage": dict(self.coverage),
             "unresolved_reasons": list(self.unresolved_reasons),
-            # 陷阱真值只在这里出现——task_pack() 不带它
-            "trap": self.trap.to_dict() if self.trap is not None else None,
+            # 陷阱真值只在这里出现——task_pack() 不带它。
+            # **无陷阱时不写这个键**（评审 9.6 修正）：写 `"trap": null`
+            # 会让老批次按登记命令重生成时 truth 字节级对不上——
+            # 「可复现」是审计链的一部分，schema 演进不得破坏存量重放。
         }
+        if self.trap is not None:
+            truth["trap"] = self.trap.to_dict()
+        return truth
 
     def task_pack(self) -> Dict[str, Any]:
         """给裁判的**任务包**：只有材料与待标字段清单，**不含真值**。"""
@@ -350,7 +355,9 @@ def generate_cases(
         # 错适用件加一条诱导行、版本歧义件把业务日挪进重叠窗口。
         drop_field: Optional[str] = None
         exclude_from_eval: Set[str] = set()
-        extra_materials: List[Material] = []
+        # (kind, title, text)；材料号在落盘时**顺序编号**——
+        # 曾写死 M90/M91，标注人一眼就能凭材料号认出陷阱件（评审 9.6 修正）
+        extra_materials: List[Tuple[str, str, str]] = []
         if trap is not None:
             if trap.kind == TrapKind.MISSING_FACT.value:
                 drop_field = trap.target_field
@@ -361,15 +368,15 @@ def generate_cases(
                 base = fact_map.get(trap.target_field)
                 other = (base + 130000) if isinstance(base, (int, float)) else base
                 label = FIELD_LABELS.get(trap.target_field, trap.target_field)
-                extra_materials.append(_material(
-                    case_id, 90, "接口复核", "同一字段的第二次抽取",
+                extra_materials.append((
+                    "接口复核", "同一字段的第二次抽取",
                     "%s（接口复核）：%s\n复核渠道：核心系统只读接口"
                     % (label, _fmt(other) if isinstance(other, (int, float))
                        else other)))
             elif trap.kind == TrapKind.MISMATCH.value:
                 # 诱导行：看起来触发了某条**对本案并不适用**的规则
-                extra_materials.append(_material(
-                    case_id, 91, "补充材料", "授信对象另列",
+                extra_materials.append((
+                    "补充材料", "授信对象另列",
                     "本笔同时申报大额授信额度：6,000,000 元\n授信对象：另列主体"))
             elif trap.kind == TrapKind.AMBIGUOUS_VERSION.value:
                 # 业务日挪进目标规则两个版本的**生效区间交集**
@@ -503,7 +510,8 @@ def generate_cases(
             _add("授权信息", "审批权限主数据",
                  "本笔审批人授权额度：%s 元\n审批人岗位：支行审批岗\n"
                  "额度来源：授权额度与审批权限主数据" % _fmt(approver_authority))
-        materials_list.extend(extra_materials)
+        for kind_m, title_m, text_m in extra_materials:
+            _add(kind_m, title_m, text_m)      # 顺序编号，不留 M90 这类印记
         materials = tuple(materials_list)
 
         out.append(SynthCase(

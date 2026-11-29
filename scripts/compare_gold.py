@@ -133,9 +133,14 @@ def truth_agreement(annotations, truth):
     rule_ok = rule_total = 0
     mismatches = []
     trap_cases = 0
+    unmatched = []
     for annotation in annotations:
         case = truth.get(annotation.case_id)
         if case is None:
+            # 无真值可比的标注**点名**，不静默出分母（评审 9.6 修正）：
+            # 放量批次里陷阱件真值在 `_secret/`，只喂公开 truth 的话，
+            # 8 个陷阱会从分母无声消失——恰好在「判别力」缺席时冒充完成。
+            unmatched.append(annotation.case_id)
             continue
         expected = expected_labels_from_truth(case)
         if (case.get("trap")
@@ -163,7 +168,11 @@ def truth_agreement(annotations, truth):
             mismatches.append("%s 不同意未写理由（协议 §3.2 要求注明）"
                               % annotation.case_id)
     limitation = ""
-    if fact_total and not trap_cases:
+    if unmatched:
+        limitation = ("⚠ %d 份标注不在真值集内（%s）——陷阱件须把 _secret 真值"
+                      "一并喂进来再判，否则一致率分母悄悄少掉最难的件"
+                      % (len(unmatched), "、".join(unmatched[:8])))
+    elif fact_total and not trap_cases:
         limitation = ("⚠ 本批无陷阱件：两项一致率只能证伪「误报」，"
                       "证伪不了「无脑对/无脑同意」；判别力待放量批次陷阱件")
     return {
@@ -173,6 +182,7 @@ def truth_agreement(annotations, truth):
         "rule_applicability_agree": rule_ok,
         "rule_applicability_rate": round(rule_ok / rule_total, 6) if rule_total else None,
         "trap_cases": trap_cases,
+        "unmatched": unmatched,
         "mismatches": mismatches,
         "limitation": limitation,
     }

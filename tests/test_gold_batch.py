@@ -166,9 +166,36 @@ class TestNoLeak(BatchFixture):
 class TestBatchManifest(BatchFixture):
     def test_清单记录陷阱分布与局限说明(self):
         self.assertTrue(self.manifest["trap_counts"])
-        self.assertEqual(len(self.manifest["trap_case_ids"]), len(self.traps))
         self.assertIn("双向判别力", self.manifest["limitation"])
         self.assertIn("_secret", self.manifest["trap_truth_path"])
+
+    def test_公开清单不泄露陷阱号段(self):
+        """评审 9.6 修正：committed manifest 曾直接列出 trap_case_ids——
+        标注人拿到号段，8 个最难件变成开卷题，判别力归零。"""
+        blob = json.dumps(self.manifest, ensure_ascii=False)
+        self.assertNotIn("trap_case_ids", blob)
+        for item in self.traps:
+            self.assertNotIn(item["case_id"], blob,
+                             "公开清单里出现了陷阱号段")
+
+    def test_陷阱不聚集在批次尾部(self):
+        """旧实现从尾部倒序挑号位，8 个陷阱全落 0183–0200——位置本身就是泄漏。"""
+        ids = [p["case_id"] for p in self.materials]
+        positions = sorted(ids.index(i["case_id"]) for i in self.traps)
+        n = len(ids)
+        self.assertFalse(all(p >= n - len(positions) for p in positions),
+                         "陷阱全部堆在末尾（可被位置猜中）")
+        self.assertGreater(positions[-1] - positions[0], len(positions),
+                           "陷阱挤在过窄的区间内")
+
+    def test_材料编号无M90_M91印记(self):
+        """旧实现给陷阱附加行写死 M90/M91——材料号成为陷阱的指纹。"""
+        for pack in self.materials:
+            for m in pack["materials"]:
+                self.assertNotIn(m["material_id"].rsplit("-M", 1)[-1],
+                                 ("90", "91"),
+                                 "%s 的材料号 %s 暴露附加行"
+                                 % (pack["case_id"], m["material_id"]))
 
     def test_分包连续且总数一致(self):
         total = 0
