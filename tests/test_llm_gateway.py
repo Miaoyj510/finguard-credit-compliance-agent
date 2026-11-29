@@ -22,7 +22,11 @@ from finguard.agents.auditor import Auditor
 from finguard.domain.enums import CoverageFlag, Severity, Verdict
 from finguard.domain.rule import Rule
 from finguard.facts.models import Confidence, FactField, FactSet, SourceChannel
-from finguard.llm.config import load_registry, price_table_from_registry
+from finguard.llm.config import (
+    load_registry,
+    price_sources_from_registry,
+    price_table_from_registry,
+)
 from finguard.llm.cost import CostMeter
 from finguard.llm.egress import EgressGuard, MaskRegistry
 from finguard.llm.fallback import (
@@ -456,9 +460,31 @@ class TestCostAndConfig(unittest.TestCase):
                              "%s 档位默认应当关闭" % profile_id)
         self.assertEqual(registry.default_profile, "dev")
 
-    def test_单价表来自配置且未配即为空(self):
+    def test_单价表来自配置且带出处(self):
+        """单价必须**可溯源**：有价、有出处、有读取日期。"""
         registry = load_registry()
-        self.assertEqual(price_table_from_registry(registry), {})
+        table = price_table_from_registry(registry)
+        self.assertTrue(table, "配置里应有单价")
+        for model, price in table.items():
+            self.assertIn("prompt", price)
+            self.assertIn("completion", price)
+        sources = price_sources_from_registry(registry)
+        self.assertTrue(sources)
+        for model, source in sources.items():
+            self.assertTrue(source.strip(), "%s 缺单价出处" % model)
+            self.assertIn("读取日期", source)
+
+    def test_提示词带字段口径对照(self):
+        """模型曾把 monthly_revenue 说成「流水合计」——口径对照必须随提示词给出。"""
+        from finguard.llm.prompts import FIELD_GLOSSARY, build_user_prompt
+        prompt = build_user_prompt("规则 R-CR-013@3.2.0",
+                                    {"monthly_revenue": 1, "flow_6m_total": 2})
+        self.assertIn("字段口径对照", prompt)
+        self.assertIn("申报月营业收入", prompt)
+        self.assertIn("近 6 个月账户流水合计", prompt)
+        self.assertEqual(FIELD_GLOSSARY["monthly_revenue"], "申报月营业收入（月度口径）")
+        self.assertNotEqual(FIELD_GLOSSARY["monthly_revenue"],
+                            FIELD_GLOSSARY["flow_6m_total"])
 
 
 if __name__ == "__main__":

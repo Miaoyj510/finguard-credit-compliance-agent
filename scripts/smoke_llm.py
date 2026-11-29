@@ -43,6 +43,7 @@ from finguard.domain.rule import Rule                           # noqa: E402
 from finguard.llm.config import (                               # noqa: E402
     load_dotenv,
     load_registry,
+    price_sources_from_registry,
     price_table_from_registry,
 )
 from finguard.llm.cost import CostMeter                         # noqa: E402
@@ -288,7 +289,8 @@ def main(argv=None) -> int:
              "、".join(degrade["degradations"]) or "（无）", degrade["provider_calls"]))
 
     _print("第 4 步 · 成本入账")
-    meter = CostMeter(price_table=price_table_from_registry(registry))
+    meter = CostMeter(price_table=price_table_from_registry(registry),
+                      price_sources=price_sources_from_registry(registry))
     from finguard.llm.provider import LLMResponse
     meter.record("SMOKE-001", LLMResponse(
         text=result["text"], model=result["model"],
@@ -298,6 +300,8 @@ def main(argv=None) -> int:
     print("调用 %d 次 / token %d / 费用 %s（%s）"
           % (summary["total_calls"], summary["total_tokens"],
              summary["total_cost"], summary["cost_note"]))
+    for model_name, source in (summary.get("price_sources") or {}).items():
+        print("  单价出处：%s → %s" % (model_name, source))
 
     _print("第 5 步 · 端到端（模型写的理由进审查意见）")
     end_to_end = step_end_to_end(result["model"])
@@ -328,7 +332,7 @@ def main(argv=None) -> int:
                 fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
             print("已把实测模型名写回 config/model_profiles.json")
     print("")
-    print("提示：模型名与单价仍需按云服务方合同填写（单价未核实前，费用一栏会显示「不可估」）。")
+    print("提示：单价取自公开定价页并记录了读取日期；账户实际合同价如有差异需另行核对。")
     return 0
 
 

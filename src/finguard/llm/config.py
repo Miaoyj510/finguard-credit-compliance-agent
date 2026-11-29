@@ -22,6 +22,7 @@ __all__ = [
     "default_config_path",
     "load_registry",
     "price_table_from_registry",
+    "price_sources_from_registry",
     "load_dotenv",
     "env_value",
     "dotenv_path",
@@ -57,6 +58,19 @@ def price_table_from_registry(registry: ModelRegistry) -> Dict[str, Dict[str, fl
         if fallback and fallback.price_per_million and fallback.model:
             table[fallback.model] = dict(fallback.price_per_million)
     return table
+
+
+def price_sources_from_registry(registry: ModelRegistry) -> Dict[str, str]:
+    """单价出处与读取日期（报告里要能回答「这个价是哪来的、什么时候看的」）。"""
+    sources: Dict[str, str] = {}
+    for profile in registry.profile_ids():
+        for spec in (registry.get(profile).primary, registry.get(profile).fallback):
+            if spec is None or not spec.model:
+                continue
+            if spec.price_source:
+                sources[spec.model] = "%s（读取日期 %s）" % (
+                    spec.price_source, spec.price_checked_at or "未记录")
+    return sources
 
 
 # ---------------------------------------------------------------- .env

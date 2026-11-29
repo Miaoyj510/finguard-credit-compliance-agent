@@ -159,6 +159,9 @@ class ProviderSpec:
     egress_profile: str = "minimal"
     #: 每百万 token 单价——**未确认时必须留 None**，不得编造
     price_per_million: Optional[Mapping[str, float]] = None
+    #: 单价出处（公开定价页 / 合同 / 账户后台）+ 读取日期——**价格必须可溯源**
+    price_source: str = ""
+    price_checked_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -168,6 +171,8 @@ class ProviderSpec:
             "max_retries": self.max_retries,
             "egress_profile": self.egress_profile,
             "price_per_million": dict(self.price_per_million) if self.price_per_million else None,
+            "price_source": self.price_source,
+            "price_checked_at": self.price_checked_at,
         }
 
 
@@ -234,6 +239,8 @@ class ModelRegistry:
                     max_retries=int(primary_raw.get("max_retries", 1)),
                     egress_profile=primary_raw.get("egress_profile", "minimal"),
                     price_per_million=primary_raw.get("price_per_million"),
+                    price_source=primary_raw.get("price_source", ""),
+                    price_checked_at=primary_raw.get("price_checked_at", ""),
                 ),
                 fallback=(ProviderSpec(
                     provider=fallback_raw.get("provider", "minimax"),
@@ -242,6 +249,8 @@ class ModelRegistry:
                     max_retries=int(fallback_raw.get("max_retries", 1)),
                     egress_profile=fallback_raw.get("egress_profile", "minimal"),
                     price_per_million=fallback_raw.get("price_per_million"),
+                    price_source=fallback_raw.get("price_source", ""),
+                    price_checked_at=fallback_raw.get("price_checked_at", ""),
                 ) if fallback_raw else None),
                 enabled=bool(item.get("enabled", False)),
                 note=item.get("note", ""),
