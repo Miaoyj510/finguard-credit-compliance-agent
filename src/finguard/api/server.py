@@ -457,6 +457,13 @@ def make_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _is_https(self) -> bool:
+            """是否经 https 传输（反代场景看 X-Forwarded-Proto）。"""
+            proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+            if proto:
+                return proto == "https"
+            return (self.headers.get("X-Forwarded-Scheme") or "").lower() == "https"
+
         def _headers(self) -> Dict[str, str]:
             return {k: v for k, v in self.headers.items()}
 
@@ -499,9 +506,13 @@ def make_server(
             # 凭证只进 Cookie：摘掉内部字段再回响应体
             token = payload.pop("_session_token", "") if isinstance(payload, dict) else ""
             if token and status == 200:
+                # **Secure 只在 https 下加**：本地演示是 http，硬加 Secure 会让
+                # 浏览器直接拒收 Cookie（登录页直接失效）。生产走 https，必须带。
+                secure = " Secure" if self._is_https() else ""
                 extra.append((
                     "Set-Cookie",
-                    "%s=%s; Path=/; HttpOnly; SameSite=Strict" % (SESSION_COOKIE, token)))
+                    "%s=%s; Path=/; HttpOnly; SameSite=Strict%s"
+                    % (SESSION_COOKIE, token, secure)))
             self._respond(status, payload, extra)
 
         def _serve_static(self, path: str) -> bool:

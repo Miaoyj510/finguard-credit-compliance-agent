@@ -1,0 +1,194 @@
+{
+  "version": "gate8-v1",
+  "gate": "GATE-8",
+  "note": "PRD 7.7.6 / 12.4 GATE-8 的七项，加上评审方在第二轮深审中追加的十项。check 语义一律是「达标 = 该要求已满足」：file_contains 要求代码里有这个能力，file_missing_pattern 要求代码里不能有这个东西，manual 一律记「未评测」（人工项不因为「有人说好了」就自动通过）。",
+  "items": [
+    {
+      "id": "G8-01",
+      "group": "① 部署",
+      "requirement": "部署脚本可在 staging 重复执行成功（P-11）",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "本机 demo 口径实测（回滚 ≈ 7s）不能顶替 staging 演练记录"
+    },
+    {
+      "id": "G8-02",
+      "group": "② 灰度回滚",
+      "requirement": "灰度三档走通且回滚 ≤ 15 分钟演练记录",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "需含 image_digest 的演练记录"
+    },
+    {
+      "id": "G8-03",
+      "group": "③ 压测",
+      "requirement": "staging 50 并发压测报告（P95 / 错误率 / 容量与成本）",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "需压测报告：P95、错误率，以及容量与成本模型回填（PRD 7.7.2 / 7.7.3）"
+    },
+    {
+      "id": "G8-04",
+      "group": "④ 合规前置",
+      "requirement": "PP-1 ~ PP-8 逐项闭环或有书面豁免",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "需 staging 上跑完三档并留存演练记录（含 image_digest）"
+    },
+    {
+      "id": "G8-05",
+      "group": "⑤ 切换",
+      "requirement": "RTO / RPO 方案与主备切换演练记录",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "需 RTO / RPO 方案与主备切换演练记录"
+    },
+    {
+      "id": "G8-06",
+      "group": "⑥ 告警",
+      "requirement": "告警可触发且 P1 有人工响应记录",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "需一次真实触发 + P1 人工响应记录"
+    },
+    {
+      "id": "G8-07",
+      "group": "⑦ 交接",
+      "requirement": "运维交接 Runbook 交付",
+      "check": "file_sections",
+      "params": {
+        "file": "docs/RUNBOOK.md",
+        "sections": [
+          "值班",
+          "告警分级",
+          "升级路径",
+          "密钥轮换",
+          "部署与回滚",
+          "演练记录"
+        ]
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-08",
+      "group": "评审追加 · 身份源",
+      "requirement": "机构 IdP 接入完成（生产身份源）",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "评审裁决 ①：自建账号定性为 dev/staging 身份源，机构 IdP 接入是上线前提"
+    },
+    {
+      "id": "G8-09",
+      "group": "评审追加 · 密钥",
+      "requirement": "密钥不入库：.env 被 gitignore 且 .env.example 无密钥值",
+      "check": "env_clean",
+      "params": {
+        "gitignore": ".env",
+        "example": ".env.example"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-10",
+      "group": "评审追加 · 传输",
+      "requirement": "会话 Cookie 在 https 下带 Secure 标志",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/api/server.py",
+        "pattern": "Secure"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-11",
+      "group": "评审追加 · fail-closed",
+      "requirement": "prod 未接身份服务或关掉鉴权 → 拒绝启动",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/api/__main__.py",
+        "pattern": "拒绝启动"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-12",
+      "group": "评审追加 · 环境隔离",
+      "requirement": "compose 的 env_file 随环境切换（不再固定吃 dev.env）",
+      "check": "file_contains",
+      "params": {
+        "file": "docker-compose.yml",
+        "pattern": "deploy/env/\\$\\{FINGUARD_ENV"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-13",
+      "group": "评审追加 · 可查性",
+      "requirement": "「多少签核没验过身份」可聚合查询",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/audit/identity_audit.py",
+        "pattern": "count_identity_audit"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-14",
+      "group": "评审追加 · 留痕",
+      "requirement": "事件日志记录每次签核是否经身份核验",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/agents/harness/orchestrator.py",
+        "pattern": "identity_verified"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-15",
+      "group": "评审追加 · 链密钥",
+      "requirement": "链密钥 FINGUARD_CHAIN_KEY 真正生效（环境变量被读取并参与哈希）",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/storage/persistence.py",
+        "pattern": "getenv\\([^\\n]*FINGUARD_CHAIN_KEY"
+      },
+      "basis": "[4]",
+      "note": "尚未实现：哈希链当前只防朴素篡改，不抵御「掌握算法 + 库权限 + 重算锚点」"
+    },
+    {
+      "id": "G8-16",
+      "group": "评审追加 · 改写留痕",
+      "requirement": "opinions / dossier 带 revision 列（人工改写整行覆盖可追溯）",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/storage/persistence.py",
+        "pattern": "revision\\s+(TEXT|INTEGER)"
+      },
+      "basis": "[4]"
+    },
+    {
+      "id": "G8-17",
+      "group": "评审追加 · 金标",
+      "requirement": "金标陷阱件批次（识读率 / 认同率具备证伪力）",
+      "check": "manual",
+      "basis": "[21]",
+      "note": "协议 v1.2 §10 已定规格（四类陷阱各 ≥2），放量批次执行"
+    },
+    {
+      "id": "G8-18",
+      "group": "评审追加 · 金标",
+      "requirement": "缺事实降级第三判据样本（缺失字段须选在规则实际引用的字段上）",
+      "check": "manual",
+      "basis": "[21]",
+      "note": "需一组「缺事实字段恰被规则引用」的样本，否则第三判据恒真"
+    },
+    {
+      "id": "G8-19",
+      "group": "评审追加 · 演练",
+      "requirement": "P-11 staging 演练记录含 image_digest",
+      "check": "manual",
+      "basis": "[4]",
+      "note": "需 staging 部署 / 回滚记录补 image_digest（当前本机记录只有 tag）"
+    }
+  ]
+}

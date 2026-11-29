@@ -140,6 +140,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "模型网关与云端接入（选型轴①：出域白名单 / 熔断降级 / 成本计量）",
         "modules": ["tests.test_llm_gateway"],
     },
+    "gate8": {
+        "slice": 9.4,
+        "desc": "GATE-8 上线前提清单、检查器与 Runbook（生产就绪交付物）",
+        "modules": ["tests.test_gate8"],
+    },
     "deploy": {
         "slice": 9.1,
         "desc": "部署形态与生产就绪（Docker 化 / 三环境隔离 / 幂等部署 / 回滚）",
@@ -164,6 +169,7 @@ SLICE_TITLES = {
     9.1: "部署与生产就绪",
     9.2: "模型网关与云端接入（选型轴①）",
     9.3: "身份与鉴权（权限矩阵 / 会话 / 签核令牌）",
+    9.4: "GATE-8 上线前提与 Runbook（生产就绪交付物）",
 }
 
 GREEN = "\033[92m"

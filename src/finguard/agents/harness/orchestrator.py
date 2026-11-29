@@ -224,6 +224,9 @@ class Harness:
             role=signer.role,
             at=now,
             note=note,
+            # 本次签核**是否经过身份服务校验**（切片 9.3 / 评审 9.3-②）：
+            # 留痕能聚合才有意义——「多少签核没验过身份」必须能查出来。
+            identity_verified=bool(record.signed_with_identity_token),
         )
         return record
 
