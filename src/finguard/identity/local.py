@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
     device_fingerprint TEXT NOT NULL,
     ip TEXT NOT NULL,
@@ -267,20 +268,38 @@ class LocalIdentityProvider(IdentityProvider):
                 "UPDATE accounts SET failed_attempts=0, locked_until=NULL WHERE account_id=?",
                 (account_id,))
         principal = self._principal_from_row(row, device_fingerprint, ip)
+        # token_id 是**凭证**（只进 HttpOnly Cookie）；session_id 是**标识**
+        # （可以出现在响应体与留痕里）。两者分开，响应体就不必暴露凭证。
         token_id = secrets.token_hex(24)
+        session_id = secrets.token_hex(12)
         issued = _now()
         expires = issued + timedelta(minutes=self.session_minutes)
         with self._conn:
             self._conn.execute(
-                "INSERT INTO sessions(token_id, account_id, device_fingerprint, ip,"
-                " issued_at, expires_at, revoked) VALUES(?,?,?,?,?,?,0)",
-                (token_id, account_id, device_fingerprint, ip, _iso(issued), _iso(expires)))
+                "INSERT INTO sessions(token_id, session_id, account_id, device_fingerprint, ip,"
+                " issued_at, expires_at, revoked) VALUES(?,?,?,?,?,?,?,0)",
+                (token_id, session_id, account_id, device_fingerprint, ip,
+                 _iso(issued), _iso(expires)))
         self._audit(account_id, "auth_ok", "登录成功", ip, device_fingerprint)
+        principal = Principal(
+            account_id=principal.account_id,
+            display_name=principal.display_name,
+            role=principal.role,
+            authority_level=principal.authority_level,
+            authorized_case_types=principal.authorized_case_types,
+            device_fingerprint=principal.device_fingerprint,
+            ip=principal.ip,
+            is_rule_author=principal.is_rule_author,
+            is_agent_principal=principal.is_agent_principal,
+            batch_mode=principal.batch_mode,
+            session_id=session_id,
+            authenticated_at=_iso(issued),
+        )
         return AuthResult(
             principal=principal,
             session_token=token_id,
             expires_at=_iso(expires),
-            session_id=token_id,
+            session_id=session_id,
         )
 
     def _principal_from_row(
@@ -329,14 +348,27 @@ class LocalIdentityProvider(IdentityProvider):
             is_rule_author=principal.is_rule_author,
             is_agent_principal=principal.is_agent_principal,
             batch_mode=principal.batch_mode,
-            session_id=row["token_id"],
+            session_id=row["session_id"],
             authenticated_at=row["issued_at"],
         )
 
     def revoke_session(self, token: str) -> bool:
+        """按**凭证**撤销（登出时由 HTTP 层拿着 Cookie 里的凭证调用）。"""
         with self._conn:
             cur = self._conn.execute(
                 "UPDATE sessions SET revoked=1 WHERE token_id=? AND revoked=0", (token,))
+        return cur.rowcount > 0
+
+    def revoke_session_by_id(self, session_id: str) -> bool:
+        """按 **session_id** 撤销（对外标识，不含凭证）。
+
+        响应体与留痕里出现的是 session_id，凭证只在 Cookie 里——
+        所以撤销接口要能只凭 session_id 干活。
+        """
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE sessions SET revoked=1 WHERE session_id=? AND revoked=0",
+                (session_id,))
         return cur.rowcount > 0
 
     # ---------------------------------------------------------------- 签核令牌

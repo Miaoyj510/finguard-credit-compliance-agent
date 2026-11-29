@@ -210,14 +210,23 @@ class TestLoginPage(unittest.TestCase):
         self.assertIn("本机演示环境", self.html)
         self.assertIn("合成数据", self.html)
 
-    def test_演示账号与岗位映射键一致(self):
-        """登录页填的账号与侧栏岗位映射的键必须一致，否则显示"未登录"。"""
+    def test_演示账号与服务端预置账号一致(self):
+        """登录页的演示按钮必须是**服务端真实存在的预置账号**。
+
+        切片 9.3-b 之前，登录页的账号与页内那张「账号 → 岗位」对照表一一对应；
+        现在岗位判定搬到了服务端（PRD 9.4 权限矩阵），对照表已删，
+        于是演示按钮必须与 `scripts/seed_demo_accounts.py` 的账号表一致——
+        否则点按钮填的账号在服务端根本不存在。
+        """
         import re
-        js = read(os.path.join(WEB, "assets", "app.js"))
-        keys = set(re.findall(r'"(u-\d+)":\s*\{', js))
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        seed = read(os.path.join(root, "scripts", "seed_demo_accounts.py"))
+        seeded = set(re.findall(r'\("(FG-[A-Z0-9]+)",', seed))
         accounts = set(re.findall(r'data-account="([^"]+)"', self.html))
-        self.assertTrue(keys, "app.js 未定义岗位映射")
-        self.assertEqual(keys, accounts, "账号与岗位映射不一致")
+        self.assertTrue(seeded, "预置账号表为空")
+        self.assertEqual(accounts, seeded, "登录页演示账号与服务端预置账号不一致")
+        js = read(os.path.join(WEB, "assets", "app.js"))
+        self.assertNotIn('"u-001"', js, "前端不应再有账号到岗位的本地对照表")
 
     def test_四个演示岗位对应三处闸门与只读岗(self):
         for token in ("合规审查岗", "风险研判岗", "贷后管理岗", "内审稽核岗",
@@ -372,9 +381,15 @@ class TestReviewGaps75(unittest.TestCase):
 
     # --- R-F3 签核按登录岗位校验 ---
     def test_签核按钮按当前岗位校验(self):
-        self.assertIn("gate:", self.js, "岗位映射缺闸门归属")
+        """岗位与闸门归属现在由**服务端会话**下发（PRD 9.4 权限矩阵）。
+
+        要点没变：签核按钮的资格随当前登录岗位变化、无资格时必须说清
+        「职责分离」，而且拿不到会话时**默认禁用**（fail-closed）。
+        """
+        self.assertIn("sign_gates", self.js, "资格判定须用服务端下发的可签核闸门")
         self.assertIn("职责分离", self.js, "无资格签核必须给出职责分离理由")
         self.assertIn("applyGateQualification", self.js, "资格指示须随登录岗位刷新")
+        self.assertIn("signs[i].disabled = !ok", self.js, "无资格必须禁用签核按钮")
         for token in ("sign", "data-gate"):
             self.assertIn(token, self.js)
 
@@ -429,9 +444,17 @@ class TestReviewGaps75(unittest.TestCase):
         html = page("workbench.html")
         self.assertNotIn("R-CR-021 v", html, "未判定规则不得出现版本号意见")
 
-    # --- R-F12 退出真的退出 ---
-    def test_退出清理本地登录态(self):
-        self.assertIn("removeItem", self.js)
+    # --- R-F12 退出真的退出（切片 9.3-b 起：撤销的是**服务端会话**） ---
+    def test_退出撤销服务端会话(self):
+        """退出必须让会话**真的失效**，而不是只清一个本地键。
+
+        切片 9.3-b 之前本地键就是登录态（服务端不认），
+        现在登录态在服务端，退出必须打 `DELETE /api/session`——
+        否则关掉页面再回来还能继续用同一个会话。
+        """
+        self.assertIn('"/api/session"', self.js)
+        self.assertIn('method: "DELETE"', self.js)
+        self.assertIn("credentials", self.js)
 
 
 class TestPrdLoginAlignment(unittest.TestCase):
@@ -463,3 +486,44 @@ class TestPrdLoginAlignment(unittest.TestCase):
         section = self.prd[self.prd.index("### 10.2.5"):]
         for token in ("合成数据", "无法代签", "设备指纹"):
             self.assertIn(token, section)
+
+
+class TestIdentityIsServerSide(unittest.TestCase):
+    """评审意见 A5：登录与岗位资格**必须由服务端说了算**。
+
+    此前登录页只把账号写进 localStorage 就跳走，页内还有一张
+    「账号 → 岗位」对照表——敲个 u-001 就是内控合规审查岗。
+    这三条断言把那两条演示路径**钉死**。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with io.open(os.path.join(root, "web", "login.html"), encoding="utf-8") as fh:
+            cls.login = fh.read()
+        with io.open(os.path.join(root, "web", "assets", "app.js"), encoding="utf-8") as fh:
+            cls.appjs = fh.read()
+
+    def test_登录页调用真实登录接口(self):
+        self.assertIn('fetch("/api/session"', self.login)
+        self.assertIn('"POST"', self.login)
+
+    def test_登录页不再用localStorage冒充登录态(self):
+        self.assertNotIn('localStorage.setItem("fg.account"', self.login)
+        self.assertNotIn("fg.role", self.login)
+
+    def test_前端不再有账号到岗位的本地对照表(self):
+        """岗位映射只能在服务端（PRD 9.4 权限矩阵）出现。"""
+        self.assertNotIn('"u-001"', self.appjs)
+        self.assertNotIn('"u-004"', self.appjs)
+        self.assertNotIn("var SCOPE", self.appjs)
+
+    def test_前端身份来自服务端会话(self):
+        self.assertIn("fetchSession", self.appjs)
+        self.assertIn('"/api/session"', self.appjs)
+        self.assertIn("sign_gates", self.appjs)
+
+    def test_拿不到会话时签核按钮默认禁用(self):
+        """fail-closed：会话没回来之前，签核按钮就是不可点的。"""
+        self.assertIn("applyGateQualification(null)", self.appjs)
+        self.assertIn("signs[i].disabled = !ok", self.appjs)

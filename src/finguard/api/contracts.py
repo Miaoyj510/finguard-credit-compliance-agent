@@ -38,7 +38,11 @@ class Route:
     summary: str
     response: Tuple[Field, ...] = ()
     query: Tuple[Field, ...] = ()
+    #: 请求体字段（POST 等写端点）——**必填字段缺失即 400**
+    body: Tuple[Field, ...] = ()
     tags: Tuple[str, ...] = ()
+    #: 是否需要会话（默认按标签推断：会话类端点必须带会话）
+    requires_session: Optional[bool] = None
 
     def path_params(self) -> Tuple[str, ...]:
         out = []
@@ -78,6 +82,36 @@ ROUTES: Tuple[Route, ...] = (
           query=(Field("from_seq", "int", False, "回放起点 seq"),
                  Field("expected_stage", "string", False, "期望的案件当前阶段")),
           tags=("审计",)),
+    # —— 身份与会话（切片 9.3-b）——
+    Route("POST", "/api/session", "登录（账号口令 + 设备指纹）",
+          response=(Field("account_id", "string"), Field("display_name", "string"),
+                    Field("role", "string"), Field("authority_level", "int"),
+                    Field("authorized_case_types", "array"),
+                    Field("sign_gates", "array"),
+                    Field("session_id", "string"), Field("expires_at", "string")),
+          body=(Field("account_id", "string", True, "实名账号"),
+                Field("password", "string", True, "口令"),
+                Field("device_fingerprint", "string", False, "设备指纹")),
+          tags=("会话",), requires_session=False),
+    Route("GET", "/api/session", "当前身份",
+          response=(Field("account_id", "string"), Field("display_name", "string"),
+                    Field("role", "string"), Field("authority_level", "int"),
+                    Field("authorized_case_types", "array"),
+                    Field("sign_gates", "array"),
+                    Field("session_id", "string"), Field("expires_at", "string")),
+          tags=("会话",)),
+    Route("DELETE", "/api/session", "登出（撤销会话）",
+          response=(Field("revoked", "bool"), Field("session_id", "string")),
+          tags=("会话",)),
+    Route("POST", "/api/session/sign-token", "申请一次性签核令牌",
+          response=(Field("token", "string"), Field("expires_at", "string"),
+                    Field("case_id", "string"), Field("gate_id", "string"),
+                    Field("action", "string")),
+          body=(Field("case_id", "string", True, "案件号"),
+                Field("case_type", "string", True, "案件类型"),
+                Field("gate_id", "string", True, "闸门编号（GATE-A/B/C）"),
+                Field("action", "string", False, "动作（默认「签核」）")),
+          tags=("会话",)),
     Route("GET", "/api/knowledge/search", "依据检索（只返回引用）",
           response=(Field("query", "string"), Field("hits", "array"),
                     Field("count", "int")),

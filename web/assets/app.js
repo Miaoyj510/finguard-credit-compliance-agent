@@ -180,37 +180,39 @@
     }
   }
 
-  /* ---------- 侧栏当前用户 ---------- */
-  var SCOPE = {
-    "u-001": { role: "内控合规审查岗", level: "授权层级 2", scope: "GATE-A 审查意见签核", gate: "GATE-A" },
-    "u-002": { role: "风险研判岗", level: "授权层级 3", scope: "GATE-B 处置建议签核", gate: "GATE-B" },
-    "u-003": { role: "贷后管理岗", level: "授权层级 2", scope: "GATE-C 预警处置签核", gate: "GATE-C" },
-    "u-004": { role: "内审稽核岗", level: "授权层级 3", scope: "只读 · 导出取证包", gate: null }
-  };
+  /* ---------- 侧栏当前用户（身份以服务端会话为准 · 切片 9.3-b） ----------
+     ⚠ 身份**不再由前端推导**：此前页内有一张「账号 → 岗位」对照表，
+     在地址栏敲个 u-001 就能变成「内控合规审查岗」——那正是评审意见 A5
+     说的「演示登录路径」。现在岗位、层级、可签核闸门**全部来自服务端会话**
+     （GET /api/session）。拿不到会话就是「未登录」，
+     且签核按钮**默认禁用**（fail-closed），不是默认放行。 */
+  var SESSION = null;
 
-  function currentAccount() {
-    var account = "";
-    try { account = window.localStorage.getItem("fg.account") || ""; } catch (e) { account = ""; }
-    if (!account) {
-      account = new URLSearchParams(window.location.search).get("role") || "";
-    }
-    return account;
+  function fetchSession() {
+    if (!window.fetch) { return Promise.resolve(null); }
+    return fetch("/api/session", {
+      credentials: "same-origin",
+      headers: { "Accept": "application/json" }
+    }).then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; });
   }
 
-  /* 评审修复 R-F3：资格指示与签核按钮跟随当前登录岗位。
-     登录页承诺了「岗位权限可见」，业务页就必须兑现——
-     无资格账号看到恒绿的「✓ 有资格」是演示层面的职责分离谎言。 */
-  function applyGateQualification(account) {
-    var meta = SCOPE[account];
+  /* 评审修复 R-F3：资格指示与签核按钮跟随**服务端会话**的岗位。
+     岗位与可签核闸门来自 PRD 9.4 权限矩阵（服务端下发），前端不猜。 */
+  function applyGateQualification(session) {
+    var gates = (session && session.sign_gates) || [];
+    var role = session ? session.role : "";
+    var account = session ? session.account_id : "";
     var signs = document.querySelectorAll("[data-action='sign']");
     for (var i = 0; i < signs.length; i++) {
       var gate = signs[i].getAttribute("data-gate") || "GATE-A";
       var bar = signs[i].closest(".gate-bar");
       var qual = bar ? bar.querySelector(".g-qual") : null;
-      var ok = !!meta && meta.gate === gate;
+      var ok = gates.indexOf(gate) >= 0;
       if (qual) {
+        qual.classList.remove("no");
         if (ok) {
-          qual.textContent = "当前签核人资格：" + meta.role + "（" + account + "）";
+          qual.textContent = "当前签核人资格：" + role + "（" + account + "）";
         } else {
           qual.classList.add("no");
           qual.textContent = account
@@ -218,18 +220,17 @@
             : "未登录 · 签核须先登录并按岗位授权（FR-GATE-02）";
         }
       }
-      if (!ok) { signs[i].disabled = true; }
+      signs[i].disabled = !ok;
     }
   }
 
-  function initUser() {
+  function initUser(session) {
     var side = document.querySelector(".side");
     if (!side) return;
     var box = document.createElement("div");
     box.className = "side-user";
-    box.setAttribute("data-current-user", "");
-    var account = currentAccount();
-    var meta = SCOPE[account];
+    box.setAttribute("data-current-user", session ? session.account_id : "");
+    var account = session ? session.account_id : "";
     var avatar = document.createElement("span");
     avatar.className = "avatar";
     avatar.setAttribute("aria-hidden", "true");
@@ -238,43 +239,52 @@
     wrap.className = "u-top";
     var name = document.createElement("span");
     name.className = "u-name";
-    name.textContent = account || "未登录";
+    name.textContent = session ? (session.display_name || account) : "未登录";
     var roleLine = document.createElement("div");
     roleLine.className = "u-role";
-    roleLine.textContent = meta ? meta.role : "请先登录后再操作";
+    roleLine.textContent = session ? session.role : "请先登录后再操作";
     wrap.appendChild(avatar);
     wrap.appendChild(name);
     box.appendChild(wrap);
     box.appendChild(roleLine);
-    if (meta) {
+    if (session) {
       var scope = document.createElement("div");
       scope.className = "u-scope";
       scope.textContent = "权限范围：";
       var b = document.createElement("b");
-      b.textContent = meta.scope;
+      var gates = session.sign_gates || [];
+      b.textContent = gates.length ? ("可签核 " + gates.join(" / ")) : "只读（无签核权）";
       scope.appendChild(b);
       var lv = document.createElement("div");
-      lv.textContent = meta.level;
+      lv.textContent = "授权层级 " + session.authority_level;
       scope.appendChild(lv);
       box.appendChild(scope);
     }
-    /* 评审修复 R-F12：「退出」必须真的清掉本地登录态，
-       否则回到登录页再进来仍是旧账号，权限演示失真。 */
+    /* 退出：先撤销服务端会话（会话撤销后 Cookie 即失效），再回登录页。 */
     var out = document.createElement("button");
     out.type = "button";
     out.className = "u-out";
-    out.textContent = account ? "切换账号 / 退出" : "去登录";
+    out.textContent = session ? "切换账号 / 退出" : "去登录";
     out.addEventListener("click", function () {
-      try { window.localStorage.removeItem("fg.account"); } catch (e) { /* 演示态忽略 */ }
+      if (session && window.fetch) {
+        fetch("/api/session", { method: "DELETE", credentials: "same-origin" })
+          .catch(function () { /* 忽略：本地跳转照常 */ });
+      }
       window.location.href = "login.html";
     });
     box.appendChild(out);
     side.appendChild(box);
-    applyGateQualification(account);
   }
 
   document.addEventListener("DOMContentLoaded", function () {
-    initUser();
+    /* 先按「未登录」处理：签核按钮默认禁用（fail-closed）；
+       拿到服务端会话后再按岗位放开。 */
+    applyGateQualification(null);
+    fetchSession().then(function (session) {
+      SESSION = session;
+      initUser(session);
+      applyGateQualification(session);
+    });
     tickTimers();
     initFilter();
     initActions();

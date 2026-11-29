@@ -195,7 +195,9 @@ class TestSessions(IdentityFixture):
         result = self._login()
         principal = self.provider.verify_session(result.session_token)
         self.assertEqual(principal.account_id, "FG-U2")
-        self.assertEqual(principal.session_id, result.session_token)
+        self.assertEqual(principal.session_id, result.session_id)
+        # 凭证与标识**分离**：响应体与留痕里出现 session_id，凭证只在 Cookie 里
+        self.assertNotEqual(result.session_id, result.session_token)
 
     def test_撤销会话后立即失效(self):
         result = self._login()

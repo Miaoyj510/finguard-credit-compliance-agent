@@ -133,7 +133,7 @@ SUITES: Dict[str, Dict] = {
     "identity": {
         "slice": 9.3,
         "desc": "身份与鉴权（PRD 9.4 权限矩阵 / 会话 / 一次性签核令牌）",
-        "modules": ["tests.test_identity"],
+        "modules": ["tests.test_identity", "tests.test_identity_api"],
     },
     "llm": {
         "slice": 9.2,
