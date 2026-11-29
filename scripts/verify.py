@@ -130,6 +130,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "持久化落库与只读 API（契约先行 · 零依赖）",
         "modules": ["tests.test_persistence_api"],
     },
+    "identity": {
+        "slice": 9.3,
+        "desc": "身份与鉴权（PRD 9.4 权限矩阵 / 会话 / 一次性签核令牌）",
+        "modules": ["tests.test_identity"],
+    },
     "llm": {
         "slice": 9.2,
         "desc": "模型网关与云端接入（选型轴①：出域白名单 / 熔断降级 / 成本计量）",
@@ -158,6 +163,7 @@ SLICE_TITLES = {
     9: "持久化落库与只读 API",
     9.1: "部署与生产就绪",
     9.2: "模型网关与云端接入（选型轴①）",
+    9.3: "身份与鉴权（权限矩阵 / 会话 / 签核令牌）",
 }
 
 GREEN = "\033[92m"

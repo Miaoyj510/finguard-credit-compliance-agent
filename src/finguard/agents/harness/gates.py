@@ -151,6 +151,10 @@ class GateRecord:
     escalations: Tuple[Escalation, ...] = ()
     amendments: Tuple[Amendment, ...] = ()
     submissions: int = 0
+    #: 本次签核**是否经身份服务校验**（切片 9.3）：接入身份服务并校验签核令牌后为 True。
+    #: False 表示**尚未接入身份校验**——留痕里必须看得见，否则「已签核」会被误读成
+    #: 「身份已核验」。这不是放行开关，只是把事实记下来。
+    signed_with_identity_token: bool = False
 
     # ---------------- 状态（只读） ----------------
     @property
@@ -172,6 +176,7 @@ class GateRecord:
             "signed_by": self.signed_by,
             "signed_role": self.signed_role,
             "signed_at": self.signed_at,
+            "signed_with_identity_token": self.signed_with_identity_token,
             "device_fingerprint": self.device_fingerprint,
             "ip": self.ip,
         }
@@ -205,6 +210,43 @@ class GateRecord:
         ):
             if not isinstance(value, str) or not value.strip():
                 raise GateSignError("签核人缺少 %s（FR-GATE-03 不可代签）" % name)
+
+    def _check_sign_token(
+        self,
+        signer: Signer,
+        *,
+        sign_token: Optional[str],
+        verifier: Optional[Any],
+        case_id: str,
+    ) -> bool:
+        """身份服务签核令牌校验（切片 9.3）。
+
+        闸门**不认识**任何具体身份实现——verifier 是鸭子类型，
+        只要求有 ``verify(token, case_id=, gate_id=, action=, account_id=,
+        device_fingerprint=) -> bool``。生产接线时必须配置它。
+        """
+        if verifier is None:
+            # 未接入身份服务：按既有规则放行，但**在痕迹里标明没校验身份**
+            return False
+        if not sign_token:
+            raise GateSignError(
+                "已接入身份校验：签核必须携带一次性签核令牌（FR-GATE-03 不可代签）")
+        try:
+            ok = verifier.verify(
+                sign_token,
+                case_id=case_id,
+                gate_id=self.gate_id,
+                action="签核",
+                account_id=signer.account_id,
+                device_fingerprint=signer.device_fingerprint,
+            )
+        except GateSignError:
+            raise
+        except Exception as exc:                 # noqa: BLE001 - 校验器异常一律拒签
+            raise GateSignError("签核令牌校验失败：%s" % exc)
+        if not ok:
+            raise GateSignError("签核令牌无效或与本次签核不匹配")
+        return True
 
     def _check_qualification(self, signer: Signer, case_type: Optional[str]) -> None:
         """FR-GATE-02 三重校验 + G-5 职责分离。
@@ -243,11 +285,26 @@ class GateRecord:
         if signer.is_rule_author:
             raise GateSignError("签核人不得为规则发布人（G-5 / FR-GOV-01 双人复核）")
 
-    def sign(self, signer: Signer, now: str, *, case_type: Optional[str] = None) -> None:
+    def sign(
+        self,
+        signer: Signer,
+        now: str,
+        *,
+        case_type: Optional[str] = None,
+        sign_token: Optional[str] = None,
+        verifier: Optional[Any] = None,
+        case_id: str = "",
+    ) -> None:
         """签核放行。
 
         任何一项校验不过都抛 GateSignError，**闸门状态保持不变**（不产生半成品状态）。
         `case_type` 为**本案实际类型**；不传时退回闸门规格（直接操作记录的旧调用兼容）。
+
+        **切片 9.3 起的身份校验（可选但生产必须接）**：传入 ``verifier`` 后，
+        签核**必须**携带一次性签核令牌，且令牌要与本次签核（案件 / 闸门 / 动作 /
+        账号 / 设备）绑定一致——校验即消费，令牌不可重放。
+        未传 verifier 时按既有规则放行，但签核记录里 ``signed_with_identity_token``
+        为 False：**「已签核」不等于「身份已核验」**，这个区别必须留在痕迹里。
         """
         if self._state is GateState.APPROVED:
             raise GateSignError("闸门 %s 已签核，不可重复签核" % self.gate_id)
@@ -257,6 +314,8 @@ class GateRecord:
             )
         moment = _parse_time(now, "签核时间")
         self._check_identity(signer, "签核")
+        token_verified = self._check_sign_token(
+            signer, sign_token=sign_token, verifier=verifier, case_id=case_id)
         self._check_qualification(signer, case_type)
 
         self._state = GateState.APPROVED
@@ -265,6 +324,7 @@ class GateRecord:
         self.signed_at = moment.isoformat()
         self.device_fingerprint = signer.device_fingerprint
         self.ip = signer.ip
+        self.signed_with_identity_token = token_verified
 
     def return_to_author(
         self, signer: Signer, reason: str, now: str, *, case_type: Optional[str] = None
@@ -349,6 +409,7 @@ class GateRecord:
         return {
             "gate_id": self.gate_id,
             "stage": self.stage.value,
+            "signed_with_identity_token": self.signed_with_identity_token,
             "state": self._state.value,
             "required_role": self.required_role,
             "required_authority_level": self.required_authority_level,
