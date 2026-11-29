@@ -173,6 +173,63 @@ class TestMiniMaxProvider(unittest.TestCase):
         with self.assertRaises(ProviderUnavailable):
             provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
 
+    def test_原生端点的status_code被识别(self):
+        """实测结构：{"base_resp": {"status_code": 2069, "status_msg": "..."}}。"""
+        def transport(payload, headers, timeout):
+            return {"base_resp": {"status_code": 2069,
+                                  "status_msg": 'The model "X" is no longer available.'}}
+
+        provider = self._provider(transport)
+        with self.assertRaises(ProviderUnavailable) as ctx:
+            provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertIn("2069", str(ctx.exception))
+
+    def test_OpenAI兼容端点的错误结构被识别(self):
+        """实测结构：{"type": "error", "error": {"message": "..."}}。"""
+        def transport(payload, headers, timeout):
+            return {"type": "error",
+                    "error": {"type": "not_found_error", "message": "model not found",
+                              "http_code": "404"}}
+
+        provider = self._provider(transport)
+        with self.assertRaises(ProviderUnavailable) as ctx:
+            provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertIn("model not found", str(ctx.exception))
+
+    def test_推理模型只回推理过程时报错并提示调大max_tokens(self):
+        """实测：推理型模型（M2.5）会先出 reasoning_content；预算被推理吃光时没有正文。"""
+        def transport(payload, headers, timeout):
+            return {"base_resp": {"status_code": 0, "status_msg": ""},
+                    "model": "MiniMax-M2.5",
+                    "choices": [{"message": {
+                        "content": "",
+                        "reasoning_content": "先想一想……",
+                        "reasoning_details": []}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 16}}
+
+        provider = self._provider(transport)
+        with self.assertRaises(ProviderInvalidResponse) as ctx:
+            provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertIn("max_tokens", str(ctx.exception))
+
+    def test_推理模型的正文与用量可解析(self):
+        def transport(payload, headers, timeout):
+            return {"base_resp": {"status_code": 0, "status_msg": ""},
+                    "model": "MiniMax-M2.5",
+                    "choices": [{"message": {
+                        "content": "  触发规则。  ",
+                        "reasoning_content": "推理过程",
+                        "reasoning_details": []}}],
+                    "usage": {"prompt_tokens": 204, "completion_tokens": 29,
+                              "completion_tokens_details": {"reasoning_tokens": 24}}}
+
+        provider = self._provider(transport)
+        response = provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertEqual(response.text, "触发规则。")
+        self.assertEqual(response.prompt_tokens, 204)
+        self.assertEqual(response.completion_tokens, 29)
+        self.assertEqual(response.model, "MiniMax-M2.5")
+
 
 # ---------------------------------------------------------------- 熔断降级
 class TestFallback(unittest.TestCase):

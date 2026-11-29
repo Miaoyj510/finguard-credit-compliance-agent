@@ -40,9 +40,11 @@ def build_rule_text(rule: Rule, evaluation: Evaluation) -> str:
     parts = ["规则 %s@%s" % (rule.rule_id, rule.version)]
     if rule.description:
         parts.append("说明：%s" % rule.description)
-    parts.append("条件：%s" % evaluation.reason or rule.dsl)
-    if evaluation.hit_label:
-        parts.append("命中标签：%s" % evaluation.hit_label)
+    reason = evaluation.reason if evaluation is not None else ""
+    parts.append("条件：%s" % (reason or rule.dsl))
+    hit_label = getattr(evaluation, "hit_label", None) if evaluation is not None else None
+    if hit_label:
+        parts.append("命中标签：%s" % hit_label)
     parts.append("严重度档位：%s（由规则库定义，不可改动）" % rule.severity.value)
     return "；".join(parts)
 

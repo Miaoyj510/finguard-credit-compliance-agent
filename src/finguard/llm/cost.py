@@ -109,8 +109,10 @@ class CostMeter:
             "models": models,
             "cost_by_model": costs,
             "total_cost": (sum(priced) if priced else None),
-            "cost_note": ("部分模型单价未配置，总费用仅覆盖已配置部分"
-                          if models and len(priced) < len(models) else
-                          ("全部模型单价未配置，费用不可估" if models else "尚无调用")),
+            "cost_note": (
+                "尚无调用" if not models else
+                ("全部模型单价未配置，费用不可估" if not priced else
+                 ("部分模型单价未配置，总费用仅覆盖已配置部分"
+                  if len(priced) < len(models) else "单价齐备，费用可算"))),
             "per_case": {cid: c.to_dict() for cid, c in sorted(self.cases.items())},
         }

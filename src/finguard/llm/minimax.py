@@ -152,22 +152,42 @@ class MiniMaxProvider(LLMProvider):
         """解析响应。**缺字段即报非法响应**，不返回半截内容。"""
         if not isinstance(data, Mapping):
             raise ProviderInvalidResponse("模型响应不是对象")
-        base = data.get("base_resp") or {}
-        code = base.get("code", 0) if isinstance(base, Mapping) else 0
-        if code not in (0, None):
-            raise ProviderUnavailable("模型返回错误码 %s：%s"
-                                      % (code, base.get("msg", "")))
+
+        # 错误结构有两种（实测）：
+        #   · MiniMax 原生端点：{"base_resp": {"status_code": 2069, "status_msg": "..."}}
+        #   · OpenAI 兼容端点：{"type": "error", "error": {"message": "...", "http_code": "404"}}
+        base = data.get("base_resp")
+        if isinstance(base, Mapping):
+            code = base.get("status_code", base.get("code", 0))
+            msg = base.get("status_msg", base.get("msg", ""))
+            if code not in (0, None):
+                raise ProviderUnavailable("模型返回错误码 %s：%s" % (code, msg))
+        error = data.get("error")
+        if isinstance(error, Mapping):
+            raise ProviderUnavailable(
+                "模型返回错误 %s：%s"
+                % (error.get("type", ""), error.get("message", "")))
+
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ProviderInvalidResponse("模型响应缺少 choices")
         first = choices[0]
         message = first.get("message") if isinstance(first, Mapping) else None
         content = (message or {}).get("content") if isinstance(message, Mapping) else None
-        if not isinstance(content, str):
+        if not isinstance(content, str) or not content.strip():
+            # 推理型模型（M2.5 等）会先出 reasoning_content；若 max_tokens 太小，
+            # 推理就把预算吃光，正文为空——这**不是**接口坏了，是预算不够。
+            reasoning = ""
+            if isinstance(message, Mapping):
+                reasoning = str(message.get("reasoning_content") or "")
+            if reasoning:
+                raise ProviderInvalidResponse(
+                    "模型只返回了推理过程、没有正文（reasoning 占满了 max_tokens）——"
+                    "调大 max_tokens 再试")
             raise ProviderInvalidResponse("模型响应缺少正文")
         usage = data.get("usage") or {}
         return LLMResponse(
-            text=content,
+            text=content.strip(),
             model=str(data.get("model") or self.model),
             prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
             completion_tokens=int(usage.get("completion_tokens", 0) or 0),
