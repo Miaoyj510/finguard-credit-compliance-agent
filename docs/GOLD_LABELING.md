@@ -22,9 +22,16 @@
 
 | 角色 | 负责 | 纪律 |
 | --- | --- | --- |
-| 实现方 Agent（`feat/impl`） | 标注 A 组（奇数号案件） | **不得**读取 B 组的任何标注文件 |
-| 评审方 Agent（`review/impl`） | 标注 B 组（偶数号案件） | **不得**读取 A 组的任何标注文件 |
+| 实现方 Agent（`feat/impl`） | 标注**全量案件**（标注人 A） | **不得**读取 B 组的任何标注文件 |
+| 评审方 Agent（`review/impl`） | 标注**全量案件**（标注人 B） | **不得**读取 A 组的任何标注文件 |
 | 仲裁（人工） | 分歧项 | 只看分歧清单与两份理由，不看真值 |
+
+> **P-1 修订（v1.1，2026-11-29，ARBITRATION B1-003）**：原 §2 写的是
+> 「A 组奇数 / B 组偶数」的**拆分标注**，与 §5 仲裁规则、`compare_gold.py`
+> 的**交集**一致率语义、PRD 12.3「双人独立标注」（每件双标）全部冲突——
+> 拆分口径下案件级一致率恒为空集，一致率这个指标就无从谈起。
+> 现改为**双方全量标注同一批案件**；奇偶号只作**起草顺序**（避免两边同序
+> 起草导致措辞趋同），不再作为分工边界。
 
 硬约束：
 
@@ -35,6 +42,14 @@
 5. **枚举封闭**——五个字段的取值必须落在 `LABEL_SCALES` 内；自由文本无法机械比对
 6. **盲标批次必须是裁判没见过的批次**——实现方在开发生成器时**必然**见过早期批次的真值，
    因此那些案件不能作盲标样本；须换 seed / 前缀生成**全新批次**（`--prefix FG-B`）才可标
+7. **技术真值不得留在开标的工作树里**（P-2 缓解，ARBITRATION B1-004）——技术真值
+   `truth.jsonl` 在共享仓库内，任何有仓库权限的人都能取到，盲性**无法技术强制**。
+   缓解：开标方在**自己的工作树**删除该文件，并在**标注文件头声明**
+   （声明人、声明时间、删除的文件清单）；比对与仲裁在**仲裁人侧**执行。
+   标注方在声明完成前不得提交标注。
+8. **标注文件里的「作废行」不参与一致率统计**（ARBITRATION B1-005）——因失盲作废的
+   标注保留在文件里（`"void": true` + 作废原因），只作协议历史，
+   `compare_gold.py` 默认跳过它们
 
 ---
 
@@ -151,6 +166,11 @@
 | 4 | 三个字段在**无命中意见时无对象** | 枚举里没有出口，裁判被迫给无意义取值，一致率统计掺噪声 | 枚举补「不适用」 |
 | 5 | **角色冲突**：实现方在调试生成器时已见过早期批次的真值 | 那些案件不可能算盲标 | 换 seed / 前缀生成**全新批次**（`FG-B`），实现方从未见过其真值；manifest 记 `blind_batch` |
 
+> **后续修订（v1.1）**：FG-B 的前 5 号位（FG-B-0001…0005）因评审方在协议审计中
+> 读过 A 侧这 5 条标注，对 B 侧**失盲**，已按仲裁人裁决（选项①）由 **FG-C** 顶替
+> （`data/gold/pack-b/manifest.json` 的 `replaced_head` 留痕）；
+> 原 5 条标注作废保留、不参与一致率。见 `data/gold/ARBITRATION.md` B1-005。
+
 > 第 5 条是方法论上最重要的一条：**盲标的前提是裁判没见过答案**。
 > 开发者天然见过自己系统的输出，让他标自己系统的金标，盲性就破了。
 
@@ -162,12 +182,30 @@
 # 重新生成任务包（同一 seed → 同一批材料）
 python scripts/build_gold_pack.py --count 30 --seed 20261128
 
-# 校验一份标注
+# 重新生成盲标批次（头段替换：FG-C 顶替 FG-B 的前 5 号位，B1-005 / P-3）
+python scripts/build_gold_pack.py --count 30 --seed 20261201 --prefix FG-B \
+    --out data/gold/pack-b \
+    --replace-head "FG-C:5:20261129" \
+    --replace-reason "B1-005 / P-3 失盲处置（仲裁人裁决选项①）"
+
+# 校验一份标注（自动跳过作废行）
 python scripts/compare_gold.py --check data/gold/labels/impl-agent.jsonl
+
+# 单边真值比对（双人比对尚未开始时用）
+python scripts/compare_gold.py \
+    --left data/gold/labels/impl-agent.jsonl \
+    --truth data/gold/pack-b/truth.jsonl
 
 # 比对两份标注，出一致率与分歧清单
 python scripts/compare_gold.py \
     --left data/gold/labels/impl-agent.jsonl \
     --right data/gold/labels/review-agent.jsonl \
-    --truth data/gold/pack/truth.jsonl
+    --truth data/gold/pack-b/truth.jsonl
 ```
+
+## 9. 版本记录
+
+| 版本 | 日期 | 修订 | 依据 |
+| --- | --- | --- | --- |
+| v1.0 | 2026-11-28 | 首版（切片 8.0） | — |
+| **v1.1** | 2026-11-29 | ① §2 分工由**拆分标注**改为**双方全量标注**（奇偶只作起草顺序）② 硬约束补 P-2 真值删除与声明 ③ 硬约束补作废行不计一致率 ④ 试点缺陷 5 补 FG-C 顶替留痕 | ARBITRATION B1-003 / B1-004 / B1-005 |

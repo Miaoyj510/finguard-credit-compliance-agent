@@ -32,8 +32,15 @@ from finguard.eval.gold import (            # noqa: E402
 )
 
 
-def load_annotations(path):
+def load_annotations(path, *, include_void=False):
+    """读一份标注。
+
+    **作废行（``"void": true``）默认跳过**——它们是协议历史，不参与一致率统计
+    （B1-005 / P-3：FG-B-0001…0005 因对 B 侧失盲作废保留）。
+    传 ``include_void=True`` 才把它们读进来（仅供审计查看）。
+    """
     out = []
+    skipped_void = []
     with io.open(path, encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
             line = line.strip()
@@ -43,12 +50,16 @@ def load_annotations(path):
                 data = json.loads(line)
             except ValueError as exc:
                 raise AnnotationError("%s 第 %d 行不是合法 JSON：%s" % (path, lineno, exc))
+            if data.get("void") and not include_void:
+                skipped_void.append(data.get("case_id", "第 %d 行" % lineno))
+                continue
             annotation = Annotation.from_dict(data)
             try:
                 validate_annotation(annotation)
             except AnnotationError as exc:
                 raise AnnotationError("%s 第 %d 行：%s" % (path, lineno, exc))
             out.append(annotation)
+    load_annotations.last_skipped_void = skipped_void
     return out
 
 
@@ -108,7 +119,31 @@ def main() -> int:
 
     if args.check:
         annotations = load_annotations(args.check)
-        print("OK %s：%d 份标注全部合法" % (args.check, len(annotations)))
+        skipped = getattr(load_annotations, "last_skipped_void", [])
+        print("OK %s：%d 份标注全部合法%s"
+              % (args.check, len(annotations),
+                 ("（跳过作废 %d 份：%s）" % (len(skipped), "、".join(skipped)))
+                 if skipped else ""))
+        return 0
+
+    # 单边模式：只给 --left 与 --truth —— 只出「裁判 vs 技术真值」的一致率。
+    # 双人比对尚未开始时，用它先看单侧识读是否正确。
+    if args.left and not args.right:
+        if not args.truth:
+            print("需要 --right（双人比对）或 --truth（单边真值比对）")
+            return 2
+        left = load_annotations(args.left)
+        truth = load_truth(args.truth)
+        info = truth_agreement(left, truth)
+        print("单边真值比对：%s（%d 份标注，其中 %d 份命中真值文件）"
+              % (os.path.basename(args.left), len(left), info["cases"]))
+        print("  识读正确率     %s（%d / %d）"
+              % (info["fact_recognition_rate"], info["fact_recognition_correct"], info["cases"]))
+        print("  规则适用性认同 %s（%d / %d）"
+              % (info["rule_applicability_rate"], info["rule_applicability_agree"], info["cases"]))
+        skipped = getattr(load_annotations, "last_skipped_void", [])
+        if skipped:
+            print("  （跳过作废标注 %d 份：%s）" % (len(skipped), "、".join(skipped)))
         return 0
 
     if not (args.left and args.right):

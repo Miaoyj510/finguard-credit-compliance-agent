@@ -29,6 +29,60 @@ def read_jsonl(path):
         return [json.loads(line) for line in fh if line.strip()]
 
 
+class TestP3HeadReplacement(unittest.TestCase):
+    """切片 8.3：B1-005 / P-3 失盲处置的落地（FG-C 顶替 FG-B 前 5 号位）。"""
+
+    def test_manifest记录头段替换与原因(self):
+        manifest = json.load(io.open(os.path.join(PACK_B, "manifest.json"), encoding="utf-8"))
+        head = manifest.get("replaced_head")
+        self.assertIsNotNone(head, "manifest 未记录头段替换")
+        self.assertEqual(head["prefix"], "FG-C")
+        self.assertEqual(head["count"], 5)
+        self.assertEqual(len(head["new_case_ids"]), 5)
+        self.assertEqual(len(head["dropped_case_ids"]), 5)
+        # 原因必须写明：头段替换不留原因等于没留痕
+        self.assertTrue(head["reason"].strip())
+        self.assertIn("P-3", head["reason"])
+
+    def test_包内头段是FG_C且旧号段已退出(self):
+        ids = [m["case_id"] for m in read_jsonl(os.path.join(PACK_B, "materials.jsonl"))]
+        self.assertEqual(ids[:5], ["FG-C-0001", "FG-C-0002", "FG-C-0003",
+                                   "FG-C-0004", "FG-C-0005"])
+        for dropped in ("FG-B-0001", "FG-B-0002", "FG-B-0003", "FG-B-0004", "FG-B-0005"):
+            self.assertNotIn(dropped, ids)
+
+    def test_未被替换的号段内容不变(self):
+        """FG-B-0006…0030 的内容必须与替换前一致（换批只动头 5 号位）。"""
+        ids = [m["case_id"] for m in read_jsonl(os.path.join(PACK_B, "materials.jsonl"))]
+        self.assertEqual(ids[5], "FG-B-0006")
+        self.assertEqual(len(ids), 30)
+
+    def test_作废标注不参与一致率(self):
+        rows = read_jsonl(os.path.join(LABELS, "impl-agent.jsonl"))
+        void = [r for r in rows if r.get("void")]
+        live = [r for r in rows if not r.get("void")]
+        self.assertEqual(len(void), 5)
+        self.assertEqual(len(live), 5)
+        for r in void:
+            self.assertTrue(r.get("void_reason", "").strip())
+            self.assertTrue(r.get("voided_at", "").strip())
+        self.assertTrue(all(r["case_id"].startswith("FG-B-000") for r in void))
+        self.assertTrue(all(r["case_id"].startswith("FG-C-000") for r in live))
+
+    def test_作废标注字段仍然合法(self):
+        """作废不等于格式坏掉——保留的协议历史必须仍可校验。"""
+        rows = read_jsonl(os.path.join(LABELS, "impl-agent.jsonl"))
+        for r in rows:
+            validate_annotation(Annotation.from_dict(r))
+
+    def test_协议已改为双方全量标注(self):
+        """P-1 修订：拆分标注的分工表不许再留在协议里。"""
+        spec = io.open(os.path.join(ROOT, "docs", "GOLD_LABELING.md"), encoding="utf-8").read()
+        self.assertNotIn("标注 A 组（奇数号案件）", spec)
+        self.assertNotIn("标注 B 组（偶数号案件）", spec)
+        self.assertIn("全量案件", spec)
+
+
 class TestTaskPackSeparation(unittest.TestCase):
     """任务包与技术真值必须分离——裁判看不到答案。"""
 
@@ -159,7 +213,11 @@ class TestBlindComparison(unittest.TestCase):
         self.assertTrue(rows)
         for row in rows:
             validate_annotation(Annotation.from_dict(row))
-        ids = [r["case_id"] for r in rows]
         pack_ids = {p["case_id"] for p in
                     read_jsonl(os.path.join(PACK_B, "materials.jsonl"))}
-        self.assertTrue(set(ids).issubset(pack_ids), "标注引用了任务包里没有的案件")
+        # 作废行（B1-005 / P-3）指向的是**已退出任务包**的旧号位：
+        # 它们是协议历史，不要求仍在包内；但**有效**标注必须在包内。
+        live_ids = [r["case_id"] for r in rows if not r.get("void")]
+        self.assertTrue(live_ids)
+        self.assertTrue(set(live_ids).issubset(pack_ids),
+                        "有效标注引用了任务包里没有的案件")

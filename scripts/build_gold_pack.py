@@ -70,11 +70,40 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20261128)
     ap.add_argument("--out", default=os.path.join(ROOT, "data", "gold", "pack"))
     ap.add_argument("--prefix", default="FG-G", help="案件号前缀；不同批次用不同前缀")
+    ap.add_argument(
+        "--replace-head", default=None,
+        help="头段替换：新批次 PREFIX:COUNT:SEED —— 生成 COUNT 件新批次案件，"
+             "替换本批次的前 COUNT 号位（用于 B1-005 / P-3 失盲处置）")
+    ap.add_argument(
+        "--replace-reason", default="",
+        help="头段替换的原因（写进 manifest，须可审计）")
     args = ap.parse_args()
 
     rules = sorted(CREDIT_RULES, key=lambda r: (r.rule_id, r.version))
-    cases = generate_cases(rules, count=args.count, seed=args.seed,
-                          case_prefix=args.prefix)
+    cases = list(generate_cases(rules, count=args.count, seed=args.seed,
+                                case_prefix=args.prefix))
+
+    # ---- 头段替换（P-3 失盲处置）：新批次顶掉本批次的前 N 号位 ----
+    replaced_head = None
+    if args.replace_head:
+        try:
+            head_prefix, head_count, head_seed = args.replace_head.split(":")
+            head_count = int(head_count)
+            head_seed = int(head_seed)
+        except ValueError:
+            raise SystemExit("--replace-head 格式应为 PREFIX:COUNT:SEED")
+        head_cases = list(generate_cases(rules, count=head_count, seed=head_seed,
+                                         case_prefix=head_prefix))
+        dropped = cases[:head_count]
+        cases = head_cases + cases[head_count:]
+        replaced_head = {
+            "prefix": head_prefix,
+            "seed": head_seed,
+            "count": head_count,
+            "new_case_ids": [c.case_id for c in head_cases],
+            "dropped_case_ids": [c.case_id for c in dropped],
+            "reason": args.replace_reason or "（未填写原因——头段替换必须写明原因）",
+        }
 
     if not os.path.isdir(args.out):
         os.makedirs(args.out)
@@ -104,6 +133,8 @@ def main() -> int:
             "实现方在开发生成器时必然见过早期批次的真值，"
             "因此换批次（不同 seed / 前缀）后该批次才可作盲标样本。"),
     }
+    if replaced_head is not None:
+        manifest["replaced_head"] = replaced_head
     with io.open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2, sort_keys=True)
 
@@ -111,6 +142,10 @@ def main() -> int:
     print("  materials.jsonl  任务包（裁判读这个）")
     print("  truth.jsonl      技术真值（系统比对读这个）")
     print("  manifest.json    指纹 %s" % manifest["rules_fingerprint"][:23])
+    if replaced_head is not None:
+        print("  头段替换：%s（%d 件）顶掉 %s"
+              % (replaced_head["prefix"], replaced_head["count"],
+                 "、".join(replaced_head["dropped_case_ids"])))
     return 0
 
 
