@@ -2,9 +2,14 @@
 """切片 8.0 · 金标任务包与双盲比对断言。"""
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import io
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from finguard.eval.gold import (
@@ -27,6 +32,16 @@ LABELS = os.path.join(ROOT, "data", "gold", "labels")
 def read_jsonl(path):
     with io.open(path, encoding="utf-8") as fh:
         return [json.loads(line) for line in fh if line.strip()]
+
+
+def _load_script(filename):
+    """把 scripts/ 下的脚本当模块加载（它们不在包内）。"""
+    path = os.path.join(ROOT, "scripts", filename)
+    name = "finguard_script_" + filename[:-3]
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class TestP3HeadReplacement(unittest.TestCase):
@@ -52,10 +67,28 @@ class TestP3HeadReplacement(unittest.TestCase):
             self.assertNotIn(dropped, ids)
 
     def test_未被替换的号段内容不变(self):
-        """FG-B-0006…0030 的内容必须与替换前一致（换批只动头 5 号位）。"""
+        """FG-B-0006…0030 的内容必须与替换前**逐字节**一致。
+
+        评审 8.3 修正：旧断言只查 case_id 与数量——改了 FG-B-0007 的某条
+        事实而号段不变时旧断言照样绿，与 HANDOFF「逐字节不变（已断言）」
+        错位。现在钉住尾部 25 行整段的 SHA256（值来自 7b6eab6 实测），
+        任何人动内容都会红；若确属放量批次的合法重出，改动必须过评审。
+        """
         ids = [m["case_id"] for m in read_jsonl(os.path.join(PACK_B, "materials.jsonl"))]
         self.assertEqual(ids[5], "FG-B-0006")
         self.assertEqual(len(ids), 30)
+        for filename, expected in (
+            ("truth.jsonl",
+             "cb6231d2bbc8d6c9a439e0bb64a0d9704a71a0bbf3bbb845e468a3af1e54b0cc"),
+            ("materials.jsonl",
+             "31a797a98d08d7c1c3836523b48fd4cf1a0988df2282204903257bb6f7640512"),
+        ):
+            lines = io.open(os.path.join(PACK_B, filename),
+                            encoding="utf-8").readlines()
+            tail = "".join(lines[5:]).encode("utf-8")
+            self.assertEqual(
+                hashlib.sha256(tail).hexdigest(), expected,
+                "%s 的 FG-B 尾部内容变了——替换头段不得动其余号段" % filename)
 
     def test_作废标注不参与一致率(self):
         rows = read_jsonl(os.path.join(LABELS, "impl-agent.jsonl"))
@@ -221,3 +254,124 @@ class TestBlindComparison(unittest.TestCase):
         self.assertTrue(live_ids)
         self.assertTrue(set(live_ids).issubset(pack_ids),
                         "有效标注引用了任务包里没有的案件")
+
+
+class TestTruthAgreementFalsifiable(unittest.TestCase):
+    """单边真值比对必须**可证伪**（评审 8.0/8.3 修正）。
+
+    旧实现只数「标了几个 对/同意」、从不读真值内容——标注人无脑全选也
+    得 1.0，HANDOFF 的「识读正确率 1.0」当时是永真计数器的输出。
+    """
+
+    def setUp(self):
+        self.mod = _load_script("compare_gold.py")
+
+    def _truth(self, missing_field=False):
+        facts = [{"field_path": "income.monthly_revenue", "value": 1},
+                 {"field_path": "income.declared_revenue", "value": 2}]
+        rules = [{"rule_id": "R-CR-013", "coverage": "已判定",
+                  "evidence_fields": ["monthly_revenue", "declared_revenue"]}]
+        if missing_field:
+            facts.pop()  # 规则要 declared_revenue，真值里没有 → 期望「缺漏」
+        return {"FG-X-0001": {"case_id": "FG-X-0001", "facts": facts,
+                              "rules": rules}}
+
+    def _ann(self, fact_label, rule_label, notes=""):
+        return Annotation("FG-X-0001", "tester",
+                          {"fact_recognition_ok": fact_label,
+                           "rule_applicability": rule_label,
+                           "reason_quality": "不适用",
+                           "severity_appropriate": "不适用",
+                           "is_false_positive": "不适用"}, notes=notes)
+
+    def test_无脑全选对_在缺要素件上必须露馅(self):
+        truth = self._truth(missing_field=True)
+        info = self.mod.truth_agreement([self._ann("对", "同意")], truth)
+        self.assertEqual(info["fact_recognition_rate"], 0.0,
+                         "真值缺要素、标注仍答『对』——一致率必须掉下来")
+        self.assertEqual(info["trap_cases"], 1)
+        self.assertTrue(info["mismatches"])
+
+    def test_双向可查_答错方向也计入(self):
+        truth = self._truth()
+        info = self.mod.truth_agreement([self._ann("错", "同意", notes="x")], truth)
+        self.assertEqual(info["fact_recognition_rate"], 0.0)
+        self.assertIn("fact_recognition_ok", " ".join(info["mismatches"]))
+
+    def test_不同意必须带理由(self):
+        truth = self._truth()
+        info = self.mod.truth_agreement([self._ann("对", "不同意")], truth)
+        self.assertTrue(any("未写理由" in m for m in info["mismatches"]),
+                        "协议 §3.2 要求不同意注明理由——脚本必须查")
+
+    def test_无陷阱批次的局限必须随输出声明(self):
+        truth = self._truth()
+        info = self.mod.truth_agreement([self._ann("对", "同意")], truth)
+        self.assertIn("无陷阱件", info["limitation"],
+                      "全干净批次上 1.0 只证伪『误报』——局限必须写在结果里")
+
+
+class TestSelfCompareGuard(unittest.TestCase):
+    def test_同一份文件不许自比(self):
+        """自比一致率恒 1.0——「双人独立」必须先于「一致率」成立。"""
+        labels = os.path.join(ROOT, "data", "gold", "labels", "impl-agent.jsonl")
+        p = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "compare_gold.py"),
+             "--left", labels, "--right", labels],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("同一份文件", p.stdout)
+
+    def test_同标注人两份文件不许冒充双人(self):
+        labels = os.path.join(ROOT, "data", "gold", "labels", "impl-agent.jsonl")
+        tmp = tempfile.mkdtemp(prefix="gold-copy-")
+        copy = os.path.join(tmp, "copy.jsonl")
+        with io.open(labels, encoding="utf-8") as src, \
+                io.open(copy, "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+        p = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "compare_gold.py"),
+             "--left", labels, "--right", copy],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("同一标注主体", p.stdout)
+
+
+class TestReplaceHeadGuards(unittest.TestCase):
+    """头段替换的三道闸（评审 8.3 修正）：原因必填、前缀不得撞、seed 区间不得叠。"""
+
+    def _run(self, *extra):
+        tmp = tempfile.mkdtemp(prefix="gold-pack-")
+        cmd = [sys.executable, os.path.join(ROOT, "scripts", "build_gold_pack.py"),
+               "--out", tmp, "--count", "6", "--seed", "20261201",
+               "--prefix", "FG-T", *extra]
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+        return proc, tmp
+
+    def test_替换必须带原因(self):
+        p, _ = self._run("--replace-head", "FG-U:2:20260101")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--replace-reason", p.stderr + p.stdout)
+
+    def test_替换前缀不得与本批相同(self):
+        p, _ = self._run("--replace-head", "FG-T:2:20260101",
+                         "--replace-reason", "测试")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("前缀", p.stderr + p.stdout)
+
+    def test_seed区间重叠被拒(self):
+        p, _ = self._run("--replace-head", "FG-U:3:20261202",
+                         "--replace-reason", "测试")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("重叠", p.stderr + p.stdout)
+
+    def test_合规替换成功且manifest记全血缘(self):
+        p, tmp = self._run("--replace-head", "FG-U:2:20260101",
+                           "--replace-reason", "断言演练：留痕完整性")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        m = json.load(io.open(os.path.join(tmp, "manifest.json"), encoding="utf-8"))
+        head = m["replaced_head"]
+        self.assertEqual(head["reason"], "断言演练：留痕完整性")
+        self.assertEqual(head["batch_seed_range"], [20261201, 20261206])
+        self.assertEqual(head["replaced_batch"]["prefix"], "FG-T")

@@ -40,7 +40,8 @@ def build_rule_text(rule: Rule, evaluation: Evaluation) -> str:
     parts = ["规则 %s@%s" % (rule.rule_id, rule.version)]
     if rule.description:
         parts.append("说明：%s" % rule.description)
-    parts.append("条件：%s" % evaluation.reason or rule.dsl)
+    # 注意括号：`"%s" % a or b` 会先格式化再 or——空理由时规则条件会静默丢失
+    parts.append("条件：%s" % (evaluation.reason or rule.dsl))
     if evaluation.hit_label:
         parts.append("命中标签：%s" % evaluation.hit_label)
     parts.append("严重度档位：%s（由规则库定义，不可改动）" % rule.severity.value)
@@ -90,7 +91,15 @@ class ModelRationaleWriter:
             payload.fields,
             payload.quotes,
         )
-        self.egress.assert_clean(user_prompt, [r.field for r in payload.blocked])
+        # 第二道闸要扫**原值**：掩码字段（客户标识）无论长短一律禁止，
+        # 拦截字段只扫长度 ≥6 的值——短数字（"3"）出现在制度文本里属正常，
+        # 不设门槛会把闸门自己误杀。
+        blocked_names = [r.field for r in payload.blocked]
+        banned_values = [str(used[n]) for n in (r.field for r in payload.masked)
+                         if n in used]
+        banned_values += [str(used[n]) for n in blocked_names
+                          if n in used and len(str(used[n])) >= 6]
+        self.egress.assert_clean(user_prompt, blocked_names, banned_values)
 
         # 3) 调模型（可能降级）
         request = LLMRequest(

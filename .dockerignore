@@ -1,13 +1,20 @@
-# 构建上下文里不需要的东西（越小越快，也避免把本地数据带进镜像）
+# 构建上下文里不需要的东西（越小越快，也避免把本地数据带进镜像）。
+# 评审 9.1 修正：此前只排除了 data 的三个子目录，`data/` 整体（金标答案、
+# 校准、外部 manifest、原始件残留）仍在上下文里。镜像当前用 `COPY src` 没带
+# 这些数据（已构建验证 /app 只有 src 与空 data 卷），但「只拷 src」是今天的
+# 事实，不是未来的保证——把排除做在**声明层**，将来任何人把 Dockerfile 改成
+# COPY . 也带不走金标真值与报告。
 .git
 .worktrees
 reports
 deployments
-data/out
-data/tmp
-data/external/_raw
-data/gold/pack
-data/gold/pack-b
+data/
+docs/
+web/
+design-system/
+PRD*.md
+tests/
+scripts/
 __pycache__
 *.py[cod]
 *.log

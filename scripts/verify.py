@@ -200,7 +200,13 @@ class Collector(unittest.TextTestResult):
             super().addError(test, err)
         except TypeError:
             super().addError(test)
-        self.rows.append((test.__class__.__module__, test._testMethodName, "ERROR"))
+        # 类级 setUp 失败传进来的是 _ErrorHolder，没有 _testMethodName——
+        # 旧代码在这里二次崩溃，把真正的红灯整个掩掉（评审修正：
+        # 验证器自己坏了比测试红了更危险，因为它让「红」变成「查不到」）
+        name = getattr(test, "_testMethodName", None) or str(test)
+        module = getattr(getattr(test, "cls", None), "__module__",
+                         test.__class__.__module__)
+        self.rows.append((module, name, "ERROR"))
 
     def addSkip(self, test, reason):                # type: ignore[override]
         super().addSkip(test, reason)

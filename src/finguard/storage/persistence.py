@@ -10,7 +10,15 @@ SQLite（**标准库自带**、零安装、零外部依赖）足以支撑"案件
 这正是"依赖鸭子类型而不是具体类"的好处。
 
 **哈希链跨进程**：链是**全局**的（seq 与 prev_hash 跨案件连续），
-所以落库后仍能在库里整链重算校验——只追加的保证从内存搬到文件。
+所以落库后仍能在库里整链重算校验。
+
+**链保证的范围（评审 9.0 修正口径，不许夸大）**：
+检出「改动条目」「删除/截断尾部」「应用层误改写历史」「孤儿事件」——
+前两条靠整链重算 + `chain_anchor` 链头锚点，后两条靠 events 表的
+`BEFORE UPDATE/DELETE` 触发器与外键。
+**不抵御**「掌握哈希算法、持有库写权限、且会连锚点一起重算」的攻击者——
+那需要 HMAC 链密钥（`FINGUARD_CHAIN_KEY`），属生产形态切片（已登记 ROADMAP）。
+本文件此前"数据库里只有 INSERT、落盘后不可篡改"的表述是夸大，已改。
 """
 from __future__ import annotations
 
@@ -56,7 +64,7 @@ CREATE TABLE IF NOT EXISTS cases (
 
 CREATE TABLE IF NOT EXISTS events (
     seq        INTEGER PRIMARY KEY,
-    case_id    TEXT NOT NULL,
+    case_id    TEXT NOT NULL REFERENCES cases(case_id),
     kind       TEXT NOT NULL,
     at         TEXT NOT NULL,
     payload    TEXT NOT NULL,
@@ -66,8 +74,30 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_case ON events(case_id, seq);
 
+-- 链头锚点（评审 9.0 修正）：只追加表能挡「UPDATE/DELETE 触发器」，但
+-- **截掉尾部若干行**对整链重算是不可见的（剩余部分照样自洽）。锚点在
+-- 每次 append 的同一事务里更新，verify 比对锚点与链尾——截断即刻现形。
+CREATE TABLE IF NOT EXISTS chain_anchor (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    seq        INTEGER NOT NULL,
+    hash       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 只追加从「约定」升级为「库级约束」（评审 9.0 修正）。
+-- 应用层的误改写、演示里的手工 UPDATE 都会被直接拒绝。
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events 只追加：UPDATE 被拒绝（评审 9.0）');
+END;
+
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events 只追加：DELETE 被拒绝（评审 9.0）');
+END;
+
 CREATE TABLE IF NOT EXISTS dossier_layers (
-    case_id      TEXT NOT NULL,
+    case_id      TEXT NOT NULL REFERENCES cases(case_id),
     layer        TEXT NOT NULL,
     payload      TEXT NOT NULL,
     content_hash TEXT NOT NULL,
@@ -76,7 +106,7 @@ CREATE TABLE IF NOT EXISTS dossier_layers (
 );
 
 CREATE TABLE IF NOT EXISTS opinions (
-    case_id     TEXT NOT NULL,
+    case_id     TEXT NOT NULL REFERENCES cases(case_id),
     opinion_id  TEXT NOT NULL,
     payload     TEXT NOT NULL,
     written_at  TEXT NOT NULL,
@@ -90,31 +120,61 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
 
+#: 已打开的文件库路径 → Repository（评审 9.0 修正：单写者约束做成机制，不靠自觉）。
+#: 同进程两个 Repository 指向同一文件时各自的 RLock 互不相干——
+#: next_seq→last_hash→INSERT 的读改写会互相踩（实测：24 次追加只剩 6 行，
+#: 丢的是审计事件而链校验仍报 ok）。第二个未关闭的同路径实例直接报错。
+#: 内存库各连各的（每个 ":memory:" 是独立库），不设限。
+_OPEN_PATHS: Dict[str, "Repository"] = {}
+_OPEN_PATHS_LOCK = threading.Lock()
+
+
 def _synchronized(method):
     """给仓库方法加锁——多线程下 SQLite 访问必须串行化。"""
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lock:
             return method(self, *args, **kwargs)
+    wrapper.__synchronized__ = True      # 供「锁覆盖率」断言检查（评审 9.0）
     return wrapper
 
 
 class Repository:
-    """SQLite 仓库（案件 / 事件 / 卷宗层 / 意见）。"""
+    """SQLite 仓库（案件 / 事件 / 卷宗层 / 意见）。
+
+    **单写者约束**：同一文件库同一进程只允许一个打开的实例；跨进程多写
+    同样不被支持（WAL 只保证读写并存，不保证两个写者的读改写原子）。
+    违反约束时构造即报错，而不是静默竞态。
+    """
 
     def __init__(self, path: str = ":memory:") -> None:
         self.path = path
+        self._registry_key = None
+        if path != ":memory:":
+            key = os.path.abspath(path)
+            with _OPEN_PATHS_LOCK:
+                holder = _OPEN_PATHS.get(key)
+                if holder is not None and getattr(holder, "_conn", None) is not None:
+                    raise sqlite3.ProgrammingError(
+                        "同一库文件已有打开的 Repository（%s）——SQLite 形态"
+                        "单写进程，请复用同一实例" % key)
+                _OPEN_PATHS[key] = self
+            self._registry_key = key
         # **跨线程使用**（切片 9.1 的容器形态：ThreadingHTTPServer 每个请求一个线程）。
         # sqlite3 默认禁止跨线程用连接，这里显式放开，并由 _lock 串行化所有访问——
-        # 放开不等于不安全：有锁就是安全的。
+        # 放开不等于不安全：有锁就是安全的（前提是单实例，见上方单写者约束）。
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        # WAL + 外键：并发读的可见性与引用完整性
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(SCHEMA)
-        self._conn.commit()
+        try:
+            self._conn = sqlite3.connect(path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            # WAL + 外键：并发读的可见性与引用完整性
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+        except Exception:
+            self._unregister()
+            raise
 
     # ---------------- 案件 ----------------
     @_synchronized
@@ -188,15 +248,29 @@ class Repository:
                 " VALUES (?,?,?,?,?,?,?)",
                 (seq, case_id, kind, at, body, prev_hash, digest),
             )
+            # 链头锚点与事件**同一事务**——不存在「事件入了、锚点没动」的缝隙
+            self._conn.execute(
+                "INSERT INTO chain_anchor (id, seq, hash, updated_at)"
+                " VALUES (1,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,"
+                " hash=excluded.hash, updated_at=excluded.updated_at",
+                (seq, digest, at),
+            )
         return Event(seq=seq, case_id=case_id, kind=kind, at=at,
                     payload=dict(payload), prev_hash=prev_hash, hash=digest)
+
+    @_synchronized
+    def load_anchor(self) -> Optional[Dict[str, Any]]:
+        """链头锚点（评审 9.0 修正：截断检测的比对基准）。"""
+        row = self._conn.execute(
+            "SELECT seq, hash, updated_at FROM chain_anchor WHERE id = 1").fetchone()
+        return dict(row) if row is not None else None
 
     @_synchronized
     def next_seq(self) -> int:
         row = self._conn.execute("SELECT MAX(seq) AS m FROM events").fetchone()
         return 1 if row is None or row["m"] is None else int(row["m"]) + 1
 
-    @_synchronized
     @_synchronized
     def last_hash(self) -> str:
         row = self._conn.execute(
@@ -271,7 +345,28 @@ class Repository:
 
     @_synchronized
     def close(self) -> None:
-        self._conn.close()
+        """关闭前把 WAL 合并回主库文件（评审 9.0 修正）。
+
+        不做 checkpoint 就退出，事件会留在 `-wal` 边文件里——
+        只拷走 `finguard.db` 的备份会**丢掉全部事件**且毫无察觉。
+        """
+        if self._conn is not None:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass                       # 只读连接等场景下允许失败
+            self._conn.close()
+            self._conn = None
+        self._unregister()
+
+    def _unregister(self) -> None:
+        key = getattr(self, "_registry_key", None)
+        if key is None:
+            return
+        with _OPEN_PATHS_LOCK:
+            if _OPEN_PATHS.get(key) is self:
+                _OPEN_PATHS.pop(key, None)
+        self._registry_key = None
 
 
 class SqliteEventLog:
@@ -281,15 +376,22 @@ class SqliteEventLog:
     因此把它换成本实现，**切片 6 的回放逻辑一行都不用改**——
     这是当初把接口收到那么窄的原因。
 
-    只追加的保证从"内存里 append_only"变成"数据库里只有 INSERT"，
-    哈希链也照样能在库里整链重算。
+    只追加由三层机制兜底（评审 9.0 修正）：events 表的 UPDATE/DELETE
+    触发器、链头锚点、整链重算；哈希链也照样能在库里整链重算。
     """
 
     def __init__(self, repository: Repository) -> None:
         self._repo = repository
         # 与仓库**共用同一把锁**——事件日志与案件表是同一份数据，
         # 两把锁会引入锁序问题，一把锁最省事也最安全。
-        self._lock = getattr(repository, "_lock", None) or threading.RLock()
+        # 取不到锁就报错（评审 9.0 修正）：`getattr(...) or RLock()` 的
+        # 静默回退会让「一把锁」的约定在 Repository 改名后悄悄失效——
+        # 宁可炸，不静默。
+        lock = getattr(repository, "_lock", None)
+        if lock is None:
+            raise EventLogError(
+                "Repository 未暴露 _lock——SqliteEventLog 拒绝在无证锁的仓库上写入")
+        self._lock = lock
 
     # ---------------- 追加 ----------------
     @_synchronized
@@ -320,6 +422,7 @@ class SqliteEventLog:
     def since(self, case_id: str, seq: int) -> Tuple[Event, ...]:
         return tuple(e for e in self._repo.load_events(case_id) if e.seq >= seq)
 
+    @_synchronized
     def last_hash(self) -> str:
         return self._repo.last_hash()
 
@@ -330,9 +433,14 @@ class SqliteEventLog:
     # ---------------- 校验 ----------------
     @_synchronized
     def verify(self) -> ChainVerification:
-        """整链重算（与切片 6 的 ``EventLog.verify`` 同口径）。"""
+        """整链重算 + 链头锚点比对（评审 9.0 修正）。
+
+        锚点缺失或不等于链尾 ⇒ **尾部被截掉**——只重算现存行的话，
+        删掉最新几条事件是检测不到的（剩余部分自洽）。
+        """
         prev = GENESIS_HASH
-        for index, event in enumerate(self._repo.load_events()):
+        events = self._repo.load_events()
+        for index, event in enumerate(events):
             if event.seq != index + 1:
                 return ChainVerification(
                     False, event.seq,
@@ -342,4 +450,16 @@ class SqliteEventLog:
             if not event.verify_self():
                 return ChainVerification(False, event.seq, "条目内容与哈希不符（内容被改动过）")
             prev = event.hash
+        anchor = self._repo.load_anchor()
+        if anchor is not None:
+            if not events:
+                return ChainVerification(
+                    False, anchor["seq"], "锚点记到 seq %d 但链为空（整链被删）"
+                    % anchor["seq"])
+            tail = events[-1]
+            if anchor["seq"] != tail.seq or anchor["hash"] != tail.hash:
+                return ChainVerification(
+                    False, tail.seq,
+                    "链尾与锚点不符：锚点在 seq %d，链尾在 seq %d——尾部被截"
+                    % (anchor["seq"], tail.seq))
         return ChainVerification(True, None, "")

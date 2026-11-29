@@ -91,27 +91,72 @@ class TestDeployRecords(unittest.TestCase):
         self.assertEqual(len(records), 2)
         self.assertEqual(records[0]["action"], "up")
 
-    def test_坏行不致命(self):
+    def test_坏行不致命但必须告警(self):
+        """半行 = 撕裂写留下的最近历史。跳过可以，**无声**不行：
+        current_tag 会因此回退，回滚/幂等判定跟着错位（评审 9.1 修正）。"""
         with io.open(self.path, "w", encoding="utf-8") as fh:
             fh.write('{"env": "dev", "action": "up", "ok": true, "tag": "dev"}\n')
-            fh.write("这一行不是 JSON\n")
+            fh.write('{"env": "dev", "act\n')
         records = deploy.read_records(self.path)
         self.assertEqual(len(records), 1)
+        self.assertEqual(getattr(deploy.read_records, "last_corrupt_lines", []),
+                         [2], "坏行没被点名——损坏历史必须可见")
+
+    def test_记录键白名单_env变量不落盘(self):
+        """部署记录是长期本地文件：extra 里的非白名单键（如 env_vars）
+        必须被丢弃——通道一旦开好，下一次塞进去的可能就是密钥。"""
+        rec = deploy._record(self.tmp, "dev", "up", "v1", True,
+                             extra={"changed": True, "previous_tag": "v0",
+                                    "env_vars": ["FINGUARD_TAG=v1"]})
+        self.assertNotIn("env_vars", rec)
+        self.assertTrue(rec["changed"])
+        saved = deploy.read_records(deploy.log_path(self.tmp))
+        self.assertNotIn("env_vars", saved[0])
 
     def test_回滚目标跳过失败记录(self):
         records = [
             {"env": "dev", "action": "up", "ok": True, "tag": "v1"},
+            {"env": "dev", "action": "verify", "ok": True, "tag": "v1"},
             {"env": "dev", "action": "up", "ok": False, "tag": "v2"},
             {"env": "dev", "action": "up", "ok": True, "tag": "v3"},
+            {"env": "dev", "action": "verify", "ok": True, "tag": "v3"},
         ]
         self.assertEqual(deploy.last_success_tag(records, "dev", "v3"), "v1")
 
+    def test_回滚不挑起没起来的tag_受理不等于健康(self):
+        """compose up -d 返回 0 只代表「已受理」。实现方自己的日志里就有
+        `up dev ok` 紧跟 `verify dev FAIL`（SQLite 缺陷期）——回滚到那种
+        tag 等于把服务滚死（评审 9.1 修正）。"""
+        records = [
+            {"env": "dev", "action": "up", "ok": True, "tag": "dev"},
+            {"env": "dev", "action": "verify", "ok": False, "tag": "dev"},
+            {"env": "dev", "action": "up", "ok": True, "tag": "dev2"},
+            {"env": "dev", "action": "verify", "ok": True, "tag": "dev2"},
+        ]
+        self.assertIsNone(
+            deploy.last_success_tag(records, "dev", "dev2"),
+            "dev 的健康检查是 FAIL，不该成为回滚目标")
+
+    def test_回滚目标需要健康检查证据(self):
+        """up.ok 但没有 verify 记录 = 没起过没证据——不当作成功版本。"""
+        records = [
+            {"env": "dev", "action": "up", "ok": True, "tag": "v1"},
+            {"env": "dev", "action": "up", "ok": True, "tag": "v2"},
+        ]
+        self.assertIsNone(deploy.last_success_tag(records, "dev", "v2"))
+
     def test_回滚目标不取同tag(self):
-        records = [{"env": "dev", "action": "up", "ok": True, "tag": "v1"}]
+        records = [
+            {"env": "dev", "action": "up", "ok": True, "tag": "v1"},
+            {"env": "dev", "action": "verify", "ok": True, "tag": "v1"},
+        ]
         self.assertIsNone(deploy.last_success_tag(records, "dev", "v1"))
 
     def test_回滚目标不跨环境(self):
-        records = [{"env": "staging", "action": "up", "ok": True, "tag": "v1"}]
+        records = [
+            {"env": "staging", "action": "up", "ok": True, "tag": "v1"},
+            {"env": "staging", "action": "verify", "ok": True, "tag": "v1"},
+        ]
         self.assertIsNone(deploy.last_success_tag(records, "dev", "dev"))
 
     def test_回滚后当前tag取回滚目标(self):
@@ -177,11 +222,64 @@ class TestComposeAndImage(unittest.TestCase):
 
 
 class TestDryRun(unittest.TestCase):
+    """演练不污染历史——但此前这条断言查的是**错误路径**。
+
+    `_record` 写 `deploy.log_path(root)` = `<root>/deployments/deploy_log.jsonl`，
+    旧测试查 `<root>/deploy_log.jsonl`：一个从不存在的路径，读永远是 []。
+    把 dry-run 分支改成「演练也写记录」，旧断言照样全绿（评审 9.1 修正）。
+    """
+
     def test_dry_run不写部署记录(self):
         tmp = tempfile.mkdtemp(prefix="finguard-deploy-")
-        path = os.path.join(tmp, "deploy_log.jsonl")
-        deploy._record(tmp, "dev", "up", "dev", True, detail="演练", dry_run=True)
-        self.assertEqual(deploy.read_records(path), [])
+        deploy._record(tmp, "dev", "up", "dev", True, detail="演练",
+                       dry_run=True)
+        self.assertEqual(deploy.read_records(deploy.log_path(tmp)), [],
+                         "dry-run 污染了部署历史——回滚会挑到没执行过的版本")
+        # 配对断言：正常路径**必须**写得出去（否则上一条是永真断言）
+        deploy._record(tmp, "dev", "up", "dev", True, detail="实做")
+        records = deploy.read_records(deploy.log_path(tmp))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["action"], "up")
+
+
+class TestComposeEnvironment(unittest.TestCase):
+    """编排的环境注入路径（评审 9.1 修正后新增）。"""
+
+    def setUp(self):
+        with io.open(os.path.join(ROOT, "docker-compose.yml"),
+                     encoding="utf-8") as fh:
+            self.compose = fh.read()
+        with io.open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8") as fh:
+            self.dockerignore = fh.read()
+
+    def test_容器env_file跟着FINGUARD_ENV走(self):
+        """此前 `${FINGUARD_ENV_FILE:-deploy/env/dev.env}` 且 FINGUARD_ENV_FILE
+        全仓库无人设置——三套环境的容器永远吃到 dev.env，模型档位串环境。
+        只看**非注释行**（历史缺陷写在注释里供人理解，不算复活）。"""
+        self.assertIn("deploy/env/${FINGUARD_ENV:-dev}.env", self.compose)
+        code = "\n".join(l for l in self.compose.splitlines()
+                         if not l.strip().startswith("#"))
+        self.assertNotIn("FINGUARD_ENV_FILE", code)
+
+    def test_编排声明演示形态(self):
+        """prod 用这份编排起服务必须被入口拒绝（机制，不是自觉）。"""
+        self.assertIn("FINGUARD_DEPLOY_MODE: demo", self.compose)
+
+    def test_构建上下文排除数据与文档(self):
+        """镜像靠 `COPY src` 保持干净，但排除清单要在**声明层**也成立：
+        data/（含金标答案）、docs/、tests/、scripts/ 不得留在构建上下文。"""
+        for pattern in ("data/", "docs/", ".env", "tests/"):
+            self.assertIn(pattern, self.dockerignore,
+                          ".dockerignore 缺少排除：%s" % pattern)
+
+    def test_prod用演示入口被拒绝(self):
+        import importlib
+        import sys
+        api_main_name = "finguard.api.__main__"
+        mod = importlib.import_module(api_main_name)
+        self.assertNotEqual(mod.startup_block_reason("prod", "demo"), "")
+        self.assertEqual(mod.startup_block_reason("dev", "demo"), "")
+        self.assertEqual(mod.startup_block_reason("prod", "prod"), "")
 
 
 if __name__ == "__main__":

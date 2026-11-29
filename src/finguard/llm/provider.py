@@ -63,8 +63,10 @@ class LLMRequest:
     """一次模型调用的入参。
 
     ⚠ ``messages`` 里只允许出现**已过出域网关**的内容（见 egress.py）。
-    调用方若绕过网关直接构造本对象，由 provider 层的断言兜底拦截——
-    这是第二道闸，不是第一道。
+    第二道闸是 ``ModelRationaleWriter`` 在发送前调用的
+    ``EgressGuard.assert_clean``（扫字段名 + 被拦截/掩码字段的原值）；
+    provider 层本身**不复扫**——它拿不到原值，无法判断内容来源。
+    直接构造本对象绕开 writer 属于越轨路径，须先过网关再拼消息。
     """
 
     messages: Tuple[Mapping[str, str], ...]

@@ -17,9 +17,15 @@ services:
       dockerfile: Dockerfile
     image: finguard/api:${FINGUARD_TAG:-dev}
     env_file:
-      - ${FINGUARD_ENV_FILE:-deploy/env/dev.env}
+      # 评审 9.1 修正：此前写死 `${FINGUARD_ENV_FILE:-deploy/env/dev.env}` 而
+      # FINGUARD_ENV_FILE 全仓库无人设置——三套环境的容器**永远吃到 dev.env**，
+      # 模型档位/环境名在运行时串环境。跟着 FINGUARD_ENV 走才是机制。
+      - deploy/env/${FINGUARD_ENV:-dev}.env
     environment:
       FINGUARD_ENV: ${FINGUARD_ENV:-dev}
+      # 本编排是本地演示形态（只读 API 无鉴权）。prod 环境用它起服务会被
+      # 入口直接拒绝（__main__.startup_block_reason），改这里不叫部署。
+      FINGUARD_DEPLOY_MODE: demo
       FINGUARD_API_HOST: 0.0.0.0
       FINGUARD_API_PORT: 8765
       FINGUARD_DB_PATH: /app/data/finguard.db

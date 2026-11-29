@@ -31,12 +31,43 @@ class ApiError(Exception):
         self.status = status
 
 
+#: 契约类型 → Python 类型（评审 9.0：Field.type 此前只是注释，没人校验）
+_TYPE_CHECKS = {
+    "string": (str,),
+    "int": (int,),               # bool 是 int 的子类，单独排除
+    "float": (int, float),
+    "bool": (bool,),
+    "object": (dict,),
+    "array": (list, tuple),
+}
+
+
+def _type_matches(decl: str, value: Any) -> bool:
+    if decl == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if decl == "float":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    types = _TYPE_CHECKS.get(decl)
+    return True if types is None else isinstance(value, types)
+
+
 def validate_response(route: Route, payload: Mapping[str, Any]) -> None:
-    """响应必须含契约声明的全部必填字段——**接口形状不许悄悄漂移**。"""
+    """响应必须含契约声明的全部必填字段**且类型不漂移**。
+
+    只查「缺不缺」的话，把 `case_count` 从 int 改成字符串照样过——
+    接口形状就是这么悄悄漂的（评审 9.0 修正）。
+    """
     missing = [f.name for f in route.response if f.required and f.name not in payload]
     if missing:
         raise ApiError(
             "端点 %s 的响应缺字段：%s" % (route.path, "、".join(missing)), 500)
+    drifted = [
+        "%s（应为 %s，实为 %s）" % (f.name, f.type, type(payload[f.name]).__name__)
+        for f in route.response
+        if f.name in payload and not _type_matches(f.type, payload[f.name])
+    ]
+    if drifted:
+        raise ApiError("端点 %s 的响应类型漂移：%s" % (route.path, "、".join(drifted)), 500)
 
 
 class ApiApp:
@@ -70,11 +101,21 @@ class ApiApp:
             handler = getattr(self, "_h_" + route.path.strip("/").replace("/", "_")
                              .replace("{", "").replace("}", ""))
             payload = handler(params, args)
+            validate_response(route, payload)
         except ApiError as exc:
             return exc.status, {"error": str(exc)}
         except KeyError as exc:
             return 404, {"error": "未找到：%s" % exc}
-        validate_response(route, payload)
+        except (TypeError, ValueError) as exc:
+            # 客户端可控的解析错误不得逃逸（评审 9.0 修正）：
+            # 此前非法参数直接炸穿 handler 线程——keep-alive 下连接被掐、
+            # 没有任何 HTTP 响应。
+            return 400, {"error": "参数不合法：%s" % exc}
+        except Exception:                        # noqa: BLE001 - 兜底但必须留痕
+            # 内部详情只进服务端 stderr，不回显给客户端（防泄栈）。
+            import traceback
+            traceback.print_exc()
+            return 500, {"error": "内部错误，详情见服务端日志"}
         return 200, payload
 
     @staticmethod
@@ -139,8 +180,32 @@ class ApiApp:
             "chain_ok": chain.ok,
         }
 
+    def _require_case(self, case_id: str) -> None:
+        """卷宗/回放端点也要先确认案件存在（评审 9.0 修正）。
+
+        不存在的案号此前返回 200 + 空卷宗——「查无此案」与「六层不齐」
+        在审计上是两回事，且空卷宗与空事件「彼此吻合」会产出
+        `matches_dossier: true` 这种假证据。
+        """
+        if self.repository.load_case(case_id) is None:
+            raise ApiError("案件不存在：%s" % case_id, 404)
+
+    @staticmethod
+    def _int_arg(args: Mapping[str, str], name: str, default: int,
+                 lo: int, hi: Optional[int] = None) -> int:
+        """整数查询参数：非法即 400，绝不带病进引擎（评审 9.0 修正）。"""
+        raw = args.get(name, default)
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            raise ApiError("%s 必须是整数，收到：%r" % (name, raw), 400)
+        if value < lo or (hi is not None and value > hi):
+            raise ApiError("%s 超出允许范围 [%s, %s]：%d" % (name, lo, hi, value), 400)
+        return value
+
     def _h_api_cases_case_id_dossier(self, params, args):
         case_id = params["case_id"]
+        self._require_case(case_id)
         dossier = self.repository.load_dossier(case_id)
         verification = dossier.verify()
         return {
@@ -148,14 +213,17 @@ class ApiApp:
             "layers": [s.to_dict() for s in dossier.layers()],
             "completeness": verification.completeness.value,
             "missing_layers": [l.value for l in verification.missing_layers],
+            "tampered_layers": [l.value for l in
+                                getattr(verification, "tampered_layers", ())],
             "usable_for_audit": verification.usable_for_audit,
         }
 
     def _h_api_cases_case_id_replay(self, params, args):
         case_id = params["case_id"]
+        self._require_case(case_id)
         dossier = self.repository.load_dossier(case_id)
         engine = ReplayEngine(self.event_log, dossier)
-        from_seq = int(args.get("from_seq", 1) or 1)
+        from_seq = self._int_arg(args, "from_seq", 1, lo=1)
         expected = args.get("expected_stage") or None
         result = engine.replay(case_id, from_seq=from_seq, expected_stage=expected)
         return {
@@ -174,7 +242,7 @@ class ApiApp:
             return {"query": query, "hits": [], "count": 0}
         from ..knowledge.retrieval import DocRetriever
         retriever = DocRetriever(self.doc_store)
-        top_k = int(args.get("top_k", 5) or 5)
+        top_k = self._int_arg(args, "top_k", 5, lo=1, hi=50)
         hits = retriever.search(query, top_k=top_k, role=args.get("role") or None)
         return {
             "query": query,
@@ -186,7 +254,7 @@ class ApiApp:
 def make_server(app: ApiApp, host: str = "127.0.0.1", port: int = 8765):
     """用标准库起一个只读 API 服务（演示形态用）。"""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib.parse import parse_qs, urlparse
+    from urllib.parse import parse_qs, unquote, urlparse
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -201,11 +269,21 @@ def make_server(app: ApiApp, host: str = "127.0.0.1", port: int = 8765):
 
         def do_GET(self) -> None:      # noqa: N802
             parsed = urlparse(self.path)
-            query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-            status, payload = app.handle("GET", parsed.path, query)
+            # 路径要 percent-decode（评审 9.0 修正）：案号里出现
+            # 中文/空格/连字符转义（FG%2D1）时，不解码就是查得到的案件报 404
+            path = unquote(parsed.path)
+            query = {k: v[0] for k, v in parse_qs(parsed.query,
+                                                   keep_blank_values=True).items()}
+            status, payload = app.handle("GET", path, query)
             self._respond(status, payload)
 
         def log_message(self, fmt, *args):   # 静音默认访问日志
             return
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    # 优雅停机要真等在途请求（评审 9.0 修正）：ThreadingHTTPServer 默认
+    # daemon_threads=True，server_close 不 join 工作线程——SIGTERM 时
+    # 在途响应被当场掐断（客户端看到连接重置）。非守护线程 + block_on_close
+    # 让「先停收新请求、处理完再退出」成立，上限由 stop_grace_period 兜底。
+    server.daemon_threads = False
+    return server

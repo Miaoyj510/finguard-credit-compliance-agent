@@ -237,7 +237,7 @@ def _manual_item(
             note="人工事实项：须由人签字后传入，框架不代签",
         )
     value = flags[spec_key]
-    if isinstance(value, bool) or not isinstance(value, Mapping):
+    if isinstance(value, bool):
         return GateItem(
             requirement=requirement,
             metric_id=None,
@@ -246,13 +246,39 @@ def _manual_item(
             note="人工事实项：布尔形式不受理（不可审计）。须提交结构化事实：%s"
                  % "、".join(MANUAL_FACT_FIELDS),
         )
+    if not isinstance(value, Mapping):
+        return GateItem(
+            requirement=requirement,
+            metric_id=None,
+            status="not_evaluated",
+            actual="未签字",
+            note="人工事实项：%s 形式不受理（不可审计）。须提交结构化事实：%s"
+                 % (type(value).__name__, "、".join(MANUAL_FACT_FIELDS)),
+        )
+    # 显式拒签也是签字行为——「signed: false」+ 四要素齐全 ≠ 已确认
+    # （评审修正：此前完全不看 signed 键，拒签会被记成 pass）
+    if value.get("signed", True) is False:
+        return GateItem(
+            requirement=requirement,
+            metric_id=None,
+            status="not_evaluated",
+            actual="已拒签",
+            note="人工事实项：签字人明确拒签（signed=false），不构成放行依据",
+        )
     missing: List[str] = []
     for name in ("evidence", "signer", "signed_at"):
         if not str(value.get(name, "") or "").strip():
             missing.append(name)
     sec_ids = value.get("sec_ids") or []
-    if spec_key in SEC_CLASS_MANUAL_KEYS and not sec_ids:
+    if isinstance(sec_ids, str) or not isinstance(sec_ids, (list, tuple)):
+        # 字符串会逐字符拼进审计note（「S、E、C、-、0、3」），且说明提交人
+        # 没理解清单语义——按缺要素处理（评审修正）
         missing.append("sec_ids")
+        sec_ids = []
+    else:
+        sec_ids = [str(s).strip() for s in sec_ids if str(s).strip()]
+        if spec_key in SEC_CLASS_MANUAL_KEYS and not sec_ids:
+            missing.append("sec_ids")
     if missing:
         return GateItem(
             requirement=requirement,

@@ -35,8 +35,14 @@ __all__ = [
 
 
 #: 档位白名单：**只有这里登记的字段可以出域**
-#: minimal —— 规则判定所需的事实字段（当前种子规则用到的全部字段）
-#: none    —— 不允许任何事实字段出域（只发制度片段与提示词骨架）
+#: minimal —— 规则判定所需的事实字段。构成（评审修正口径）：
+#:     6 个种子规则 DSL 实际引用的字段（monthly_revenue / declared_revenue /
+#:     tenor_months / industry / branch_count / loan_amount）
+#:   + 3 个金标 B1-006 勾稽对的对方字段（flow_6m_total / approval_limit /
+#:     approver_authority——规则暂不引用，勾稽类理由需要时才会被 fact_refs 带上）。
+#:     writer 只发 evaluation.fact_refs ∩ 白名单，因此「预留」不等于「外发」。
+#: none    —— 不允许任何事实字段出域（只发制度片段与提示词骨架；
+#:            评审修正后连掩码值也不发）
 EGRESS_PROFILES: Mapping[str, Tuple[str, ...]] = {
     "minimal": (
         "monthly_revenue",
@@ -182,7 +188,7 @@ class EgressGuard:
 
         for name in sorted(fields.keys()):
             value = fields[name]
-            if name in CUSTOMER_IDENTIFIER_FIELDS:
+            if name in CUSTOMER_IDENTIFIER_FIELDS and self.profile != "none":
                 masked = self.masks.mask(value) if self.masks else "***"
                 records.append(EgressRecord(
                     field=name, action="mask",
@@ -190,6 +196,8 @@ class EgressGuard:
                     profile=self.profile, request_id=request_id))
                 payload[name] = masked
                 continue
+            # none 档位的标识字段不走掩码，直接落进下面的拦截分支——
+            # 「只发制度片段与提示词骨架」必须是**零字段**，掩码值也不行。
             if name in allowed_names:
                 records.append(EgressRecord(
                     field=name, action="allow",
@@ -246,11 +254,13 @@ class EgressGuard:
         return tuple(out)
 
     # ---------------------------------------------------------------- 自检
-    def assert_clean(self, text: str, blocked_names: Iterable[str] = ()) -> None:
-        """断言拼装后的提示词里不含被拦截字段的原值。
+    def assert_clean(self, text: str, blocked_names: Iterable[str] = (),
+                     blocked_values: Iterable[Any] = ()) -> None:
+        """断言拼装后的提示词里不含被拦截字段的**字段名与原值**。
 
         这是**第二道闸**：第一道是「不进载荷」，这一道防的是
-        「有人绕过网关直接往提示词里塞东西」。
+        「有人绕过网关直接往提示词里塞东西」——所以必须扫**原值**：
+        只查字段名，挡不住把 ``110101…`` 直接粘进提示词正文的绕行者。
         """
         from ..agents.auditor import INSTRUCTION_PATTERNS, normalize_instruction_text
 
@@ -261,3 +271,9 @@ class EgressGuard:
         for name in blocked_names:
             if name and name in (text or ""):
                 raise ValueError("提示词含被拦截字段名：%s" % name)
+        for value in blocked_values:
+            text_v = "" if value is None else str(value)
+            if text_v and text_v in (text or ""):
+                # 报错信息只带掩码片段——审计日志本身不得成为泄漏点
+                raise ValueError("提示词含被拦截/掩码字段的原值：%s%s%s"
+                                 % (text_v[:2], "…" * 3, text_v[-2:]))

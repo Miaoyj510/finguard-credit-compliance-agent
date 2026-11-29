@@ -85,30 +85,91 @@ ADJUDICATION_HINTS = {
 }
 
 
+def expected_labels_from_truth(case):
+    """从技术真值**推导期望标注**（评审 8.0/8.3 修正）。
+
+    旧实现只数「标了几个『对/同意』」，从不读真值内容——标注人无脑全选
+    也得 1.0，识读正确率是永真计数器。现在按 GOLD_LABELING §3.1/§3.2
+    从真值算期望值，标注与期望不符就计入不一致（双向可证伪）：
+
+        · fact_recognition_ok：适用规则的 evidence_fields 若有字段不在
+          真值事实表里 → 期望「缺漏」；全在 → 期望「对」。
+        · rule_applicability：生成器判定即技术真值 → 期望「同意」；
+          ⚠ 本批合成数据不埋陷阱时，这一项只能证伪「误报不同意」，
+          证伪不了「无脑同意」——放量批次必须含陷阱件（规格见
+          GOLD_LABELING 第 10 节），否则报告必须带此局限说明。
+    """
+    rules = case.get("rules") or ()
+    # 真值事实表用 field_path（income.monthly_revenue），evidence_fields 用短名
+    fact_names = {(f.get("field_name")
+                   or (f.get("field_path") or "").rsplit(".", 1)[-1])
+                  for f in (case.get("facts") or ())}
+    applicable = [r for r in rules if r.get("coverage") != "不适用"]
+    missing = sorted({field for r in applicable
+                      for field in (r.get("evidence_fields") or ())
+                      if field not in fact_names})
+    return {
+        "fact_recognition_ok": "缺漏" if missing else "对",
+        "rule_applicability": "同意",
+        "missing_fact_fields": missing,
+    }
+
+
 def truth_agreement(annotations, truth):
-    """裁判 vs 技术真值：识读正确率与规则适用性认同率。"""
+    """裁判 vs 技术真值：逐件用真值推导期望标注，再比对（评审修正）。"""
     fact_ok = fact_total = 0
     rule_ok = rule_total = 0
+    mismatches = []
+    trap_cases = 0
     for annotation in annotations:
         case = truth.get(annotation.case_id)
         if case is None:
             continue
+        expected = expected_labels_from_truth(case)
+        if expected["fact_recognition_ok"] != "对" or expected["missing_fact_fields"]:
+            trap_cases += 1
         fact_total += 1
-        if annotation.labels.get("fact_recognition_ok") == "对":
+        if annotation.labels.get("fact_recognition_ok") == \
+                expected["fact_recognition_ok"]:
             fact_ok += 1
+        else:
+            mismatches.append("%s fact_recognition_ok：标注 %s，真值期望 %s"
+                              % (annotation.case_id,
+                                 annotation.labels.get("fact_recognition_ok"),
+                                 expected["fact_recognition_ok"]))
         rule_total += 1
-        if annotation.labels.get("rule_applicability") == "同意":
+        label = annotation.labels.get("rule_applicability")
+        if label == expected["rule_applicability"]:
             rule_ok += 1
+        else:
+            mismatches.append("%s rule_applicability：标注 %s，真值期望 %s"
+                              % (annotation.case_id, label,
+                                 expected["rule_applicability"]))
+        if label == "不同意" and not (annotation.notes or "").strip():
+            mismatches.append("%s 不同意未写理由（协议 §3.2 要求注明）"
+                              % annotation.case_id)
+    limitation = ""
+    if fact_total and not trap_cases:
+        limitation = ("⚠ 本批无陷阱件：两项一致率只能证伪「误报」，"
+                      "证伪不了「无脑对/无脑同意」；判别力待放量批次陷阱件")
     return {
         "cases": fact_total,
         "fact_recognition_correct": fact_ok,
         "fact_recognition_rate": round(fact_ok / fact_total, 6) if fact_total else None,
         "rule_applicability_agree": rule_ok,
         "rule_applicability_rate": round(rule_ok / rule_total, 6) if rule_total else None,
+        "trap_cases": trap_cases,
+        "mismatches": mismatches,
+        "limitation": limitation,
     }
 
 
 def main() -> int:
+    for _stream in ("stdout", "stderr"):   # Windows GBK 控制台打 ⚠/中文会炸（同 run_eval.py）
+        try:
+            getattr(sys, _stream).reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="金标标注校验与双盲比对")
     ap.add_argument("--check", default=None, help="只校验这一份标注")
     ap.add_argument("--left", default=None)
@@ -141,6 +202,10 @@ def main() -> int:
               % (info["fact_recognition_rate"], info["fact_recognition_correct"], info["cases"]))
         print("  规则适用性认同 %s（%d / %d）"
               % (info["rule_applicability_rate"], info["rule_applicability_agree"], info["cases"]))
+        for line in info.get("mismatches", ()):
+            print("    ✗ %s" % line)
+        if info.get("limitation"):
+            print("  %s" % info["limitation"])
         skipped = getattr(load_annotations, "last_skipped_void", [])
         if skipped:
             print("  （跳过作废标注 %d 份：%s）" % (len(skipped), "、".join(skipped)))
@@ -152,6 +217,18 @@ def main() -> int:
 
     left = load_annotations(args.left)
     right = load_annotations(args.right)
+    # 自比防护（评审 8.0/8.3 修正）：同一份文件、或同一个标注人的两份文件
+    # 相减，一致率恒为 1.0——「双盲一致率」必须来自**两个主体**，
+    # 否则这个指标天生就是一个自我确认的假数。
+    if os.path.abspath(args.left) == os.path.abspath(args.right):
+        print("拒绝比对：--left 与 --right 是同一份文件（自比一致率无意义）")
+        return 2
+    annotators_left = {a.annotator for a in left}
+    annotators_right = {a.annotator for a in right}
+    if annotators_left and annotators_left == annotators_right:
+        print("拒绝比对：两份标注出自同一标注主体（%s）——"
+              "双人独立标注要求两个主体" % "、".join(sorted(annotators_left)))
+        return 2
     report = agreement_report(left, right, labels=ADJUDICATION_HINTS)
 
     if args.truth:

@@ -71,7 +71,7 @@ class MiniMaxProvider(LLMProvider):
         key = self._api_key or os.environ.get(API_KEY_ENV, "")
         if not key:
             raise ProviderUnavailable(
-                "未配置 %s：不发起任何请求，改走模板理由（L-3 降级）" % API_KEY_ENV)
+                "未配置 %s：不发起任何请求，改走模板理由（L2 降级）" % API_KEY_ENV)
         return key
 
     # ---------------------------------------------------------------- 请求

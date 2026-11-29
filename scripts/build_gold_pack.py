@@ -65,6 +65,11 @@ def rules_fingerprint(rules) -> str:
 
 
 def main() -> int:
+    for _stream in ("stdout", "stderr"):   # Windows GBK 控制台下中文报错会乱码/炸（同 run_eval.py）
+        try:
+            getattr(sys, _stream).reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="生成金标标注任务包")
     ap.add_argument("--count", type=int, default=30)
     ap.add_argument("--seed", type=int, default=20261128)
@@ -92,6 +97,25 @@ def main() -> int:
             head_seed = int(head_seed)
         except ValueError:
             raise SystemExit("--replace-head 格式应为 PREFIX:COUNT:SEED")
+        # 原因必填要**真必填**（评审 8.3 修正）：旧实现缺原因时填占位串，
+        # 「原因非空」断言照样绿——没写原因的替换等于没留痕。
+        if not (args.replace_reason or "").strip():
+            raise SystemExit("--replace-head 必须同时给 --replace-reason："
+                             "头段替换不留原因等于没留痕")
+        if head_prefix == args.prefix:
+            raise SystemExit("--replace-head 的前缀不得与本批次前缀相同："
+                             "%s（号段会互相覆盖，无法审计谁顶了谁）" % head_prefix)
+        if not 0 < head_count <= args.count:
+            raise SystemExit("--replace-head 的 COUNT 必须在 (0, %d] 内" % args.count)
+        # seed 区间防重叠（评审 8.3 修正）：case_seed = seed + index，两批的
+        # seed 区间交叠会生成**内容相同、号段不同**的案件——「换一批没人见过
+        # 的案件」的盲性论证随之失效。
+        if head_seed < args.seed + args.count and args.seed < head_seed + head_count:
+            raise SystemExit(
+                "头段 seed 区间 [%d, %d] 与本批次 [%d, %d] 重叠——"
+                "会生成内容相同的案件，盲性不成立（协议 §7）"
+                % (head_seed, head_seed + head_count - 1,
+                   args.seed, args.seed + args.count - 1))
         head_cases = list(generate_cases(rules, count=head_count, seed=head_seed,
                                          case_prefix=head_prefix))
         dropped = cases[:head_count]
@@ -100,9 +124,12 @@ def main() -> int:
             "prefix": head_prefix,
             "seed": head_seed,
             "count": head_count,
+            "batch_seed_range": [args.seed, args.seed + args.count - 1],
+            "replaced_batch": {"prefix": args.prefix, "seed": args.seed,
+                               "count": args.count},
             "new_case_ids": [c.case_id for c in head_cases],
             "dropped_case_ids": [c.case_id for c in dropped],
-            "reason": args.replace_reason or "（未填写原因——头段替换必须写明原因）",
+            "reason": args.replace_reason.strip(),
         }
 
     if not os.path.isdir(args.out):

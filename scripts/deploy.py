@@ -88,18 +88,32 @@ def compose_args(root: str, env: str, *extra: str) -> List[str]:
 
 # ---------------------------------------------------------------- 部署记录
 def read_records(path: str) -> List[Dict[str, Any]]:
+    """读部署记录。半行（撕裂写）**跳过但必须告警**（评审 9.1 修正）。
+
+    静默跳过等于无声删除最近的部署历史：`current_tag` 会回退到更早的 tag，
+    于是触发一次本不必要的重建、甚至把回滚目标算错——而这份记录正是
+    P-11 的唯一证据载体。证据可以被撕裂，不可以被假装没看见。
+    """
     records: List[Dict[str, Any]] = []
+    corrupt: List[int] = []
     if not os.path.exists(path):
+        read_records.last_corrupt_lines = []
         return records
     with io.open(path, encoding="utf-8") as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, start=1):
             line = line.strip()
             if not line:
                 continue
             try:
                 records.append(json.loads(line))
             except ValueError:
-                continue           # 半行写入不致命，跳过
+                corrupt.append(lineno)
+    read_records.last_corrupt_lines = corrupt
+    if corrupt:
+        sys.stderr.write(
+            "⚠ 部署记录有 %d 行不可解析（第 %s 行）——已跳过；"
+            "回滚/幂等判定前请先人工核读该文件\n"
+            % (len(corrupt), "、".join(map(str, corrupt))))
     return records
 
 
@@ -113,11 +127,25 @@ def append_record(path: str, record: Dict[str, Any]) -> Dict[str, Any]:
     return record
 
 
+def tag_last_verify(records: Sequence[Dict[str, Any]], env: str,
+                    tag: str) -> Optional[bool]:
+    """该 tag **最近一次**健康检查的结果；从未查过返回 None。"""
+    for record in reversed(list(records)):
+        if (record.get("env") == env and record.get("action") == "verify"
+                and record.get("tag") == tag):
+            return bool(record.get("ok"))
+    return None
+
+
 def last_success_tag(records: Sequence[Dict[str, Any]], env: str,
                      current_tag: str = "") -> Optional[str]:
-    """回滚目标：**上一个成功且 tag 不同**的版本。
+    """回滚目标：**上一次 up 成功、且健康检查证明起过**的不同 tag。
 
     失败记录不算——回滚到一个没起来的版本是最糟的默认行为。
+    ⚠ 评审 9.1 修正：`compose up -d` 返回 0 只代表「已受理」，不代表服务
+    起来了（实现方自己的日志里就有 `up dev ok` + `verify dev FAIL` 的连续
+    记录）。所以回滚资格 = up.ok **且** 该 tag 最近一次 verify.ok——
+    「起没起」必须有证据，不能信受理回执；没证据的 tag 一律跳过。
     """
     for record in reversed(list(records)):
         if record.get("env") != env:
@@ -127,8 +155,11 @@ def last_success_tag(records: Sequence[Dict[str, Any]], env: str,
         if not record.get("ok"):
             continue
         tag = record.get("tag", "")
-        if tag and tag != current_tag:
-            return tag
+        if not tag or tag == current_tag:
+            continue
+        if tag_last_verify(records, env, tag) is not True:
+            continue
+        return tag
     return None
 
 
@@ -233,8 +264,18 @@ def _record(root: str, env: str, action: str, tag: str, ok: bool,
         "ok": bool(ok),
         "detail": detail,
     }
+    # 记录键白名单（评审 9.1 修正）：extra 里非白名单的键不落盘。
+    # 部署记录是长期留存的本地文件——「先记进去再说」会把环境变量
+    # （未来可能是密钥）变成潜伏的泄漏面。加字段必须在这里显式列出。
     if extra:
-        record.update(extra)
+        for key in ("changed", "previous_tag"):
+            if key in extra:
+                record[key] = extra[key]
+        dropped = sorted(k for k in extra
+                         if k not in ("changed", "previous_tag"))
+        if dropped:
+            sys.stderr.write("⚠ 部署记录丢弃非白名单字段：%s\n"
+                             % "、".join(dropped))
     return append_record(log_path(root), record)
 
 
@@ -258,16 +299,16 @@ def cmd_up(root: str, env: str, tag: str, dry_run: bool) -> int:
         # 幂等：仍然执行 compose up（它是幂等的），但记录「无变更」
         pass
     cmd = compose_args(root, env, "up", "-d", "--force-recreate")
-    env_pairs = ["FINGUARD_TAG=%s" % tag, "FINGUARD_ENV=%s" % env,
-                 "FINGUARD_PROJECT=%s" % project]
     result = run(cmd, dry_run, env_overrides={
         "FINGUARD_TAG": tag, "FINGUARD_ENV": env, "FINGUARD_PROJECT": project})
     sys.stdout.write(result["stdout"])
     sys.stderr.write(result["stderr"])
+    # 记录里不写 env_pairs（评审 9.1 修正）：tag/env/project 已有专列字段，
+    # 而「把环境变量原样记进日志」是一条敞着的通道——今天都是非密钥，
+    # 明天谁往里塞 FINGUARD_MASK_SALT 就同时违反「脚本不打印密钥」与 PRD 11.2。
     _record(root, env, "up", tag, result["ok"],
             detail=plan["reason"], extra={"changed": plan["changed"],
-                                         "previous_tag": current,
-                                         "env_vars": env_pairs},
+                                         "previous_tag": current},
             dry_run=dry_run)
     print("部署 %s:%s → %s（%s）" % (IMAGE_NAME, tag,
                                      "成功" if result["ok"] else "失败", plan["reason"]))
@@ -299,17 +340,25 @@ def cmd_verify(root: str, env: str, dry_run: bool) -> int:
 
 def cmd_rollback(root: str, env: str, tag: str, dry_run: bool) -> int:
     records = read_records(log_path(root))
+    if getattr(read_records, "last_corrupt_lines", ()):
+        # 历史被撕裂时 current_tag 本身就不可信，拒绝在此之上做回滚决策
+        print("部署记录尾部损坏，拒绝自动回滚：先人工核读 %s"
+              % log_path(root))
+        _record(root, env, "rollback", "", False, detail="记录损坏，未执行",
+                dry_run=dry_run)
+        return 1
     current = current_tag(records, env)
     target = tag or last_success_tag(records, env, current)
     if not target:
-        print("找不到可回滚的版本（没有 tag 不同的成功部署记录）")
+        print("找不到可回滚的版本（没有 tag 不同、且健康检查证明起过的部署记录）")
         _record(root, env, "rollback", "", False, detail="无可回滚目标",
                 dry_run=dry_run)
         return 1
+    project = _env_config(root, env).get("FINGUARD_PROJECT", project_name(env))
     cmd = compose_args(root, env, "up", "-d", "--force-recreate")
     result = run(cmd, dry_run, env_overrides={
         "FINGUARD_TAG": target, "FINGUARD_ENV": env,
-        "FINGUARD_PROJECT": project_name(env)})
+        "FINGUARD_PROJECT": project})
     _record(root, env, "rollback", target, result["ok"],
             detail="从 %s 回滚" % (current or "(无)"), dry_run=dry_run)
     print("回滚 %s → %s：%s" % (current or "(无)", target,

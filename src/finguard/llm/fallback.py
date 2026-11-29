@@ -119,6 +119,12 @@ class FallbackRunner:
         失败不会向上抛：降级链的终点是模板理由；连模板都没有时，
         抛 ProviderUnavailable（由上层决定怎么处理）。
         """
+        # ---- 层级口径（与本文件与 PRD 11.5 的定义一致，评审修正）----
+        #   主模型失败、备模型接管 → 产出仍是**模型理由**，记 L1_MODEL；
+        #   模型全挂、模板接管     → 产出是**模板理由**，记 L2_TEMPLATE；
+        #   连模板都没有（链耗尽） → 只能转**人工主导**，记 L3_HUMAN 后上抛。
+        # 留痕的 level 必须描述**实际产出属于哪级**，否则「这一件是几级
+        # 降级出来的」从记录里读出来是错的。
         # --- L1 主模型 ---
         if self.breaker.allow():
             try:
@@ -127,11 +133,12 @@ class FallbackRunner:
                 return response
             except ProviderError as exc:
                 self.breaker.record_failure()
-                self._record(DegradationLevel.L2_TEMPLATE, self.primary.name, str(exc))
+                self._record(DegradationLevel.L1_MODEL, self.primary.name,
+                             "主模型失败：%s" % exc)
         else:
-            self._record(DegradationLevel.L2_TEMPLATE, self.primary.name, "熔断打开，未发起调用")
+            self._record(DegradationLevel.L1_MODEL, self.primary.name, "熔断打开，未发起调用")
 
-        # --- L2 备模型 ---
+        # --- 备模型接管（仍是模型产出，层级记 L1）---
         if self.fallback is not None:
             try:
                 response = self.fallback.chat(request)
@@ -143,14 +150,14 @@ class FallbackRunner:
                     request_id=response.request_id,
                     degraded=True, degraded_from=self.primary.name,
                 )
-                self._record(DegradationLevel.L2_TEMPLATE, self.fallback.name, "备模型接管")
+                self._record(DegradationLevel.L1_MODEL, self.fallback.name, "备模型接管")
                 return response
             except ProviderError as exc:
-                self._record(DegradationLevel.L3_HUMAN, self.fallback.name, str(exc))
+                self._record(DegradationLevel.L2_TEMPLATE, self.fallback.name, str(exc))
 
-        # --- L3 模板理由 ---
+        # --- L2 模板理由 ---
         if self.template is not None:
-            self._record(DegradationLevel.L3_HUMAN, "template", "模板理由接管")
+            self._record(DegradationLevel.L2_TEMPLATE, "template", "模板理由接管")
             response = self.template(request)
             return LLMResponse(
                 text=response.text, model="template",
@@ -158,6 +165,8 @@ class FallbackRunner:
                 latency_ms=response.latency_ms, request_id=response.request_id,
                 degraded=True, degraded_from=self.primary.name,
             )
+        # --- L3 人工主导：机器侧已无退守，只出「须人工判定」 ---
+        self._record(DegradationLevel.L3_HUMAN, "exhausted", "降级链耗尽，转人工主导")
         raise ProviderUnavailable("降级链已耗尽且无模板退守")
 
     def _record(self, level: str, provider_name: str, reason: str) -> None:

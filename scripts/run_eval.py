@@ -93,6 +93,20 @@ def main(argv=None):
         print("  %-8s %-22s %-16s %s"
               % (metric.metric_id, metric.name[:20], metric.actual_text(),
                  _status_mark(metric.status)))
+    # 补充统计单列（评审修正：HANDOFF 声明「单列在报告里」，
+    # 此前只有 JSON 存档带、文本报告里只能在 Q-07 备注里看到一句）
+    if getattr(report.metrics, "supplementary", None):
+        print("-" * 92)
+        print(_c("补充统计（不占 PRD 指标编号）", BOLD, True))
+        for name, sup in report.metrics.supplementary.items():
+            value = sup.get("value")
+            value_text = ("%.6g" % value) if isinstance(value, float) else "不可测"
+            print("  %-14s %s（%s / %s）｜口径：%s"
+                  % (name, value_text,
+                     sup.get("numerator"), sup.get("denominator"),
+                     sup.get("口径", "")))
+            for line in (sup.get("detail") or [])[:5]:
+                print("      · %s" % line)
     print("-" * 92)
 
     print(_c("上线门槛 Gate", BOLD, True))

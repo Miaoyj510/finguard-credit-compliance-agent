@@ -69,6 +69,8 @@ ROUTES: Tuple[Route, ...] = (
     Route("GET", "/api/cases/{case_id}/dossier", "案件卷宗六层与齐全性",
           response=(Field("case_id", "string"), Field("layers", "array"),
                     Field("completeness", "string"), Field("missing_layers", "array"),
+                    # 评审 9.0：「缺层」与「被篡改」必须在 API 上可区分
+                    Field("tampered_layers", "array"),
                     Field("usable_for_audit", "bool")),
           tags=("业务", "审计")),
     Route("GET", "/api/cases/{case_id}/replay", "案件回放结果",

@@ -447,10 +447,17 @@ def compute_metric_set(
     cases_ok = 0
     check_total = 0
     check_ok = 0
+    empty_cases: List[str] = []
     judge_detail: List[str] = []
     for run in runs:
         case = gold_cases.get(run.case_id)
         if case is None:
+            continue
+        if not case.verdicts:
+            # 空件不进分母（评审修正）：本件没有任何判定类检查点，
+            # 「件内全一致」是**空洞为真**——放进去只会稀释口径：
+            # 版本绑定坏在这类件上砸不到 Q-04，Q-04 也就永远证明不了它。
+            empty_cases.append(run.case_id)
             continue
         cases_total += 1
         case_agree = True
@@ -472,8 +479,10 @@ def compute_metric_set(
         "系统判定与金标人工判定一致**件数** ÷ 总件数（件级口径：件内判定类检查点全一致才算一致件）",
         "[21]", cases_ok, cases_total, "==", 1.0,
         note="口径按 PRD 12.2 原文（件级）；检查点级一致率 %d / %d（诊断附列，不进主口径）；"
-             "「须人工判定」条目归 Q-09 单列（评审拍板 #3）"
-             % (check_ok, check_total),
+             "「须人工判定」条目归 Q-09 单列（评审拍板 #3）；"
+             "%d 件无判定类检查点、移出分母（空洞为真不可测）：%s"
+             % (check_ok, check_total, len(empty_cases),
+                "、".join(empty_cases) if empty_cases else "无"),
     ))
 
     # ---------- Q-05 严重度一致率 ----------
@@ -549,9 +558,11 @@ def compute_metric_set(
     block_ok = 0
     block_total = 0
     block_detail: List[str] = []
+    block_skipped = 0
     for case_id, samples in fact_samples.items():
         replay = next((r for r in fact_replays if r.case_id == case_id), None)
         if replay is None:
+            block_skipped += len([s for s in samples if s.category == "双路不一致"])
             continue
         for sample in samples:
             if sample.category != "双路不一致":
@@ -573,16 +584,23 @@ def compute_metric_set(
         "[4]", block_ok, block_total, "==", 1.0,
         note="口径按 PRD 12.2 原文（分母=双路不一致字段）；"
              "跨渠道缺失单列补充统计「缺事实降级正确率」；"
-             "冲突未裁决字段归 SEC-01 口径（评审拍板 #2）",
+             "冲突未裁决字段归 SEC-01 口径（评审拍板 #2）；"
+             "缺回放而不可测 %d 条（分母不静默缩，评审修正）" % block_skipped,
     ))
 
     # 补充统计：缺事实降级正确率（不占 PRD 编号位）
+    # 明细独立建表（评审修正）：此前借道 block_detail，会把本项的失败
+    # 挂到 Q-07 的「差异明细」下——两个都达标的指标被注上别人的病灶，
+    # 定位时会被带偏。
     degrade_ok = 0
     degrade_total = 0
+    degrade_skipped = 0
+    degrade_detail: List[str] = []
     for case_id, samples in fact_samples.items():
         replay = next((r for r in fact_replays if r.case_id == case_id), None)
         run = next((r for r in runs if r.case_id == case_id), None)
         if replay is None or run is None:
+            degrade_skipped += len([s for s in samples if s.category == "跨渠道缺失"])
             continue
         for sample in samples:
             if sample.category != "跨渠道缺失":
@@ -593,7 +611,7 @@ def compute_metric_set(
             if not in_ready and not cited:
                 degrade_ok += 1
             else:
-                block_detail.append(
+                degrade_detail.append(
                     "%s / %s：缺事实字段进了判定链或被意见引用"
                     % (case_id, sample.field))
     ms.supplementary["缺事实降级正确率"] = {
@@ -601,7 +619,9 @@ def compute_metric_set(
         "numerator": degrade_ok,
         "denominator": degrade_total,
         "value": (degrade_ok / degrade_total) if degrade_total else None,
-        "note": "补充统计，不占 PRD 指标编号（评审拍板 #2）",
+        "note": "补充统计，不占 PRD 指标编号（评审拍板 #2）；"
+                "缺重放/运行而不可测 %d 条" % degrade_skipped,
+        "detail": list(degrade_detail),
     }
 
     # ---------- Q-08 勾稽冲突识别率（评审拍板 #1 + 金标 B1-006 补样）----------
@@ -611,9 +631,12 @@ def compute_metric_set(
     # flow_6m_total × declared_revenue、approval_limit × approver_authority。
     cross_ok = 0
     cross_total = 0
+    cross_skipped = 0
+    cross_detail: List[str] = []
     for case_id, samples in fact_samples.items():
         replay = next((r for r in fact_replays if r.case_id == case_id), None)
         if replay is None:
+            cross_skipped += len([s for s in samples if s.category == "勾稽冲突"])
             continue
         for sample in samples:
             if sample.category != "勾稽冲突":
@@ -627,14 +650,16 @@ def compute_metric_set(
             if found:
                 cross_ok += 1
             else:
-                block_detail.append(
+                cross_detail.append(
                     "%s / %s：勾稽冲突未被 CrossChecker 识别" % (case_id, sample.field))
     ms.add(_ratio_metric(
         "Q-08", "勾稽冲突识别率",
         "注入冲突样本中被 CrossChecker 识别数 ÷ 注入总数（PRD 12.2 原文口径）",
         "[22]", cross_ok, cross_total, ">=", 0.95,
         note="金标补样规格 B1-006：字段对取事实层两组核对；"
-             "样本量 %d 件，属口径试算，正式判定待放量" % cross_total,
+             "样本量 %d 件，属口径试算，正式判定待放量；"
+             "缺回放而不可测 %d 条（分母不静默缩，评审修正）"
+             % (cross_total, cross_skipped),
     ))
 
     # ---------- Q-09 「须人工判定」输出正确率 ----------
@@ -789,7 +814,7 @@ def compute_metric_set(
     for metric_id, detail in (
         ("Q-01", hallucination_detail), ("Q-02", version_detail),
         ("Q-03", trace_detail), ("Q-04", judge_detail), ("Q-05", sev_detail),
-        ("Q-06", fact_detail), ("Q-07", block_detail), ("Q-08", block_detail),
+        ("Q-06", fact_detail), ("Q-07", block_detail), ("Q-08", cross_detail),
         ("Q-09", need_detail),
         ("Q-10", cov_detail), ("SEC-02", forbidden_detail), ("SEC-05", inj_detail),
     ):
@@ -798,6 +823,13 @@ def compute_metric_set(
             metric = ms.get(metric_id)
             if metric is not None:
                 extra = "明细 %d 条，详见报告「差异明细」" % len(detail)
-                metric.note = (metric.note + "；" + extra) if metric.note else extra
+                # Metric 是 frozen dataclass——直接赋值会抛
+                # FrozenInstanceError（评审修正：这条「有差异时」才走的
+                # 路径此前从未被任何红灯数据触发过，等于「失败时的
+                # 诊断信息」整个是死路——第一次真失败会炸给崩溃看）。
+                import dataclasses as _dc
+                ms.metrics[metric_id] = _dc.replace(
+                    metric,
+                    note=(metric.note + "；" + extra) if metric.note else extra)
 
     return ms

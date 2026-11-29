@@ -276,11 +276,15 @@ class TestMetrics(EvalFixture):
 
     def test_Q04按件级口径且剔除须人工判定(self):
         metric = self.metrics.get("Q-04")
-        self.assertEqual(metric.denominator, 30)          # 30 件
-        self.assertEqual(metric.numerator, 30)
+        # 评审修正：GOLD-REV-012 无判定类检查点，「件内全一致」是空洞为真，
+        # 必须移出分母（否则单点口径缺陷会被空件洗白）——29 件可测。
+        self.assertEqual(metric.denominator, 29)
+        self.assertEqual(metric.numerator, 29)
         self.assertIn("件级", metric.definition)
         self.assertIn("Q-09", metric.note)                 # 须人工判定归 Q-09
         self.assertIn("检查点级一致率", metric.note)        # 检查点级作诊断附列
+        self.assertIn("移出分母", metric.note)              # 空件剔除必须留痕
+        self.assertIn("GOLD-REV-012", metric.note)
 
     def test_Q07分母只含双路不一致字段(self):
         metric = self.metrics.get("Q-07")
