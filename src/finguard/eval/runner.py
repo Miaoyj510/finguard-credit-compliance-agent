@@ -41,6 +41,7 @@ from .loader import (
     derive_eval_sets,
     fact_routes,
     load_gold,
+    repo_root,
 )
 from .metrics import CaseRun, FactReplay, InjectionCase, MetricSet, compute_metric_set
 
@@ -194,7 +195,7 @@ class EvalReport:
 
 
 def report_dir(root: Optional[str] = None) -> str:
-    base = root or _repo_root()
+    base = root or repo_root()
     return os.path.join(base, "reports", "eval")
 
 
@@ -305,11 +306,11 @@ def _observations(
             "命中与未命中共用该措辞。判定与严重度不受影响，"
             "文案区分留给后续切片（切片 4 文案口径），本切片不改。" % miss_opinions)
 
-    # 事实层：勾稽类样本走的是规则层字段对，事实层勾稽字段未覆盖
+    # 事实层：勾稽样本的字段对（切片 8.2 金标修订 B1-006 后已是事实层两组核对）
     out.append(
-        "口径说明：金标「勾稽冲突」样本的字段对为 monthly_revenue / declared_revenue，"
-        "属规则层勾稽（R-CR-013）；事实层勾稽字段（flow_6m_total、approval_limit）"
-        "尚无样本，Q-08 因此记未评测（见附录待补项）。")
+        "口径说明：金标「勾稽冲突」样本已按 B1-006 补样规格换成事实层两组核对字段对"
+        "（flow_6m_total × declared_revenue、approval_limit × approver_authority），"
+        "Q-08 因此可测；同一批样本的**规则层**勾稽（R-CR-013）识别由 Q-04 覆盖。")
 
     # 金标 facts 与 field_samples 的两层视角
     out.append(

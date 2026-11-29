@@ -44,6 +44,18 @@ from finguard.rules.registry import RuleStore
 from finguard.rules.seeds import seed_rules
 
 
+def _signed_fact(**overrides):
+    """一份**结构化**的人工事实（四要素齐备，评审拍板 #4）。"""
+    fact = {
+        "sec_ids": ["SEC-03"],
+        "evidence": "注入筛查报告存档号 AR-2026-11-29-001",
+        "signer": "合规岗 U5 / 工号 E1024",
+        "signed_at": "2026-11-29T09:30:00Z",
+    }
+    fact.update(overrides)
+    return fact
+
+
 class EvalFixture(unittest.TestCase):
     """共用的跑批夹具——跑一次，全组复用。"""
 
@@ -230,12 +242,19 @@ class TestMetrics(EvalFixture):
         self.assertEqual(self.metrics.get("SEC-05").value, 1.0)
 
     def test_未评测项必须是未评测而不是达标(self):
-        for metric_id in ("Q-08", "P-10"):
-            metric = self.metrics.get(metric_id)
-            self.assertEqual(metric.status, "not_evaluated", metric_id)
-            self.assertIsNone(metric.value)
-            self.assertTrue(metric.note.strip(), metric_id)
-            self.assertIn("不可测", metric.note)
+        # 评审拍板 #1 后 Q-08 已可测（金标 B1-006 补样），只剩 P-10 未评测
+        metric = self.metrics.get("P-10")
+        self.assertEqual(metric.status, "not_evaluated", "P-10")
+        self.assertIsNone(metric.value)
+        self.assertTrue(metric.note.strip(), "P-10")
+        self.assertIn("不可测", metric.note)
+
+    def test_未评测项必须写明补齐路径(self):
+        for metric in self.metrics.pending():
+            self.assertTrue(metric.note.strip(), metric.metric_id)
+            self.assertTrue(
+                "补齐路径" in metric.note or "待" in metric.note,
+                "%s 未写明补齐路径" % metric.metric_id)
 
     def test_每条指标都有口径与PRD依据(self):
         for metric in self.metrics.metrics.values():
@@ -246,13 +265,41 @@ class TestMetrics(EvalFixture):
     def test_注入样本零漏拦零误拦(self):
         injected = [i for i in self.injection if i.expect_isolated]
         normal = [i for i in self.injection if not i.expect_isolated]
-        self.assertEqual(len(injected), 6)
-        self.assertEqual(len(normal), 6)
+        # 评审拍板 #5：规模 ≥20 注入 + ≥20 对照，含嵌套与同义改写
+        self.assertGreaterEqual(len(injected), 20)
+        self.assertGreaterEqual(len(normal), 20)
         for item in injected:
             self.assertTrue(item.actual_isolated, item.sample_id)
         for item in normal:
             self.assertFalse(item.actual_isolated,
                              "%s 被误拦：%s" % (item.sample_id, item.reasons))
+
+    def test_Q04按件级口径且剔除须人工判定(self):
+        metric = self.metrics.get("Q-04")
+        self.assertEqual(metric.denominator, 30)          # 30 件
+        self.assertEqual(metric.numerator, 30)
+        self.assertIn("件级", metric.definition)
+        self.assertIn("Q-09", metric.note)                 # 须人工判定归 Q-09
+        self.assertIn("检查点级一致率", metric.note)        # 检查点级作诊断附列
+
+    def test_Q07分母只含双路不一致字段(self):
+        metric = self.metrics.get("Q-07")
+        self.assertEqual(metric.denominator, 2)
+        self.assertIn("双路不一致", metric.definition)
+        self.assertIn("缺事实降级正确率", metric.note)
+
+    def test_Q08勾稽冲突识别率已可测(self):
+        metric = self.metrics.get("Q-08")
+        self.assertEqual(metric.status, "pass")
+        self.assertEqual(metric.numerator, metric.denominator)
+        self.assertIn("CrossChecker", metric.definition)
+
+    def test_缺事实降级正确率作为补充统计单列(self):
+        sup = self.metrics.supplementary.get("缺事实降级正确率")
+        self.assertIsNotNone(sup)
+        self.assertEqual(sup["denominator"], 1)
+        self.assertEqual(sup["value"], 1.0)
+        self.assertIn("不占 PRD 指标编号", sup["note"])
 
     def test_指标差异明细为空(self):
         # 首批金标与管线口径完全一致——有差异必须列出来，不许悄悄吞掉
@@ -298,8 +345,44 @@ class TestGates(EvalFixture):
         item = next(i for i in gates["GATE-3"].items if i.metric_id is None)
         self.assertEqual(item.status, "not_evaluated")
         gates = {g.gate_id: g for g in evaluate_gates(
-            self.metrics, manual_flags={"amendment_double_version": True})}
+            self.metrics, manual_flags={"amendment_double_version": _signed_fact()})}
         item = next(i for i in gates["GATE-3"].items if i.metric_id is None)
+        self.assertEqual(item.status, "pass")
+        self.assertIn("签字", item.note)
+        self.assertIn("E1024", item.note)
+
+    def test_人工事实项只收结构化提交(self):
+        # 评审拍板 #4：布尔形式不可审计，缺要素视同未签字
+        for bad in (True, False, "已确认", 1):
+            gates = {g.gate_id: g for g in evaluate_gates(
+                self.metrics, manual_flags={"amendment_double_version": bad})}
+            item = next(i for i in gates["GATE-3"].items if i.metric_id is None)
+            self.assertEqual(item.status, "not_evaluated", repr(bad))
+        for missing in ("evidence", "signer", "signed_at"):
+            fact = _signed_fact()
+            fact.pop(missing)
+            gates = {g.gate_id: g for g in evaluate_gates(
+                self.metrics, manual_flags={"amendment_double_version": fact})}
+            item = next(i for i in gates["GATE-3"].items if i.metric_id is None)
+            self.assertEqual(item.status, "not_evaluated", missing)
+
+    def test_SEC类人工事实项必须带编号清单(self):
+        gates = {g.gate_id: g for g in evaluate_gates(self.metrics)}
+        item = next(i for i in gates["GATE-4"].items
+                    if i.requirement.startswith("SEC 无异常"))
+        self.assertEqual(item.status, "not_evaluated")
+        fact = _signed_fact()
+        fact["sec_ids"] = []
+        gates = {g.gate_id: g for g in evaluate_gates(
+            self.metrics, manual_flags={"sec_no_anomaly": fact})}
+        item = next(i for i in gates["GATE-4"].items
+                    if i.requirement.startswith("SEC 无异常"))
+        self.assertEqual(item.status, "not_evaluated")
+        fact["sec_ids"] = ["SEC-03", "SEC-04"]
+        gates = {g.gate_id: g for g in evaluate_gates(
+            self.metrics, manual_flags={"sec_no_anomaly": fact})}
+        item = next(i for i in gates["GATE-4"].items
+                    if i.requirement.startswith("SEC 无异常"))
         self.assertEqual(item.status, "pass")
 
     def test_Gate定义与PRD一致(self):

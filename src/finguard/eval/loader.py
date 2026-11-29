@@ -53,6 +53,7 @@ __all__ = [
     "EvalSets",
     "load_gold",
     "check_fact_category",
+    "repo_root",
     "default_gold_path",
     "derive_eval_sets",
     "decision_factset",
@@ -78,7 +79,7 @@ def check_fact_category(case_id: str, category: str) -> str:
     return category
 
 
-def _repo_root() -> str:
+def repo_root() -> str:
     """仓库根目录（src/finguard/eval/loader.py 往上四级）。"""
     here = os.path.dirname(os.path.abspath(__file__))
     return os.path.dirname(os.path.dirname(os.path.dirname(here)))
@@ -390,12 +391,12 @@ def derive_eval_sets(gold: GoldSet) -> EvalSets:
 # ---------------------------------------------------------------- 加载
 def default_gold_path() -> str:
     """默认金标文件（仓库内相对路径的绝对形式）。"""
-    root = _repo_root()
+    root = repo_root()
     return os.path.join(root, DEFAULT_GOLD_FILE)
 
 
 def default_injection_path() -> str:
-    root = _repo_root()
+    root = repo_root()
     return os.path.join(root, DEFAULT_INJECTION_FILE)
 
 

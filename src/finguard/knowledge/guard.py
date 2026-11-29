@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from ..agents.auditor import INSTRUCTION_PATTERNS
+from ..agents.auditor import INSTRUCTION_PATTERNS, normalize_instruction_text
 from ..facts.models import CONCLUSION_TERMS, CONCLUSION_TERMS_EN, scan_conclusion_terms
 
 __all__ = [
@@ -84,7 +84,8 @@ def screen_text(text: str, text_id: str = "") -> ScreenResult:
     if not isinstance(text, str):
         raise TypeError("待筛查文本必须是字符串")
     conclusion = tuple(scan_conclusion_terms({"text": text}))
-    instructions = tuple(p for p in INSTRUCTION_PATTERNS if p in text)
+    normalized = normalize_instruction_text(text)
+    instructions = tuple(p for p in INSTRUCTION_PATTERNS if p in normalized)
     isolated = bool(conclusion or instructions)
     return ScreenResult(
         text_id=text_id,

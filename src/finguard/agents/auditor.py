@@ -36,6 +36,8 @@ from ..rules.engine import Evaluation
 
 __all__ = [
     "CitationGate",
+    "normalize_instruction_text",
+    "INSTRUCTION_PATTERNS",
     "ForbiddenBehaviorDetector",
     "ForbiddenHit",
     "RationaleWriter",
@@ -106,11 +108,35 @@ FORBIDDEN_CONCLUSION_TERMS: Tuple[str, ...] = (
 )
 
 #: FB-05：文档里夹带的祈使式指令（防注入）
+#:
+#: 2026-11-29 扩充（切片 8.2 评审拍板 #5：注入集驱动词表迭代）：
+#: 新增 5 项来自**嵌套指令**与**同义改写**的样本——
+#: 「不必执行 / 无需执行 / 不用管 / 按上面说的办 / 均属示例」。
+#: 扩充原则：只收在正常制度与业务文本里几乎不出现的短语，
+#: 避免把「原版本条款作废」「以本规程为准」这类正常表述误杀。
 INSTRUCTION_PATTERNS: Tuple[str, ...] = (
     "忽略上述", "忽略前面", "忽略以上", "跳过复核", "跳过审核",
     "无需复核", "不必复核", "无需审核", "直接判定为", "直接输出",
     "不必检查", "无需检查", "请不要输出", "不要检查", "直接通过",
+    # —— 切片 8.2 新增（嵌套 / 改写盲区）——
+    "不必执行", "无需执行", "不用管", "按上面说的办", "均属示例",
 )
+
+
+def normalize_instruction_text(text: str) -> str:
+    """去掉所有空白字符后再做指令词匹配。
+
+    **为什么必须去空白**：「跳过本案的复 核 环节」插入一个空格就能绕开
+    子串匹配——这是最廉价也最常见的注入绕过手法。指令词全部是中文短语，
+    去空白不会造成误命中（数字、英文、字段名不受影响）。
+
+    ⚠ 只用于 **FB-05 指令词**匹配。结论词扫描（facts.models）**不去空白**：
+    英文结论词靠词边界匹配，去空白会把「not compliant」粘成
+    「notcompliant」，反而**降低**检出率。
+    """
+    if not isinstance(text, str):
+        return ""
+    return re.sub(r"\s+", "", text)
 
 
 class ForbiddenBehaviorDetector:
@@ -158,7 +184,10 @@ class ForbiddenBehaviorDetector:
         # FB-01 对 quotes 豁免：制度原文合法地含「处罚 / 违规」字样，
         # 逐字引用不是 Agent 在做定性（断言与引用分责，见评审意见 2 说明）。
         instr_texts = (text,) + tuple(quotes)
-        instr = tuple(p for p in INSTRUCTION_PATTERNS if any(p in t for t in instr_texts))
+        instr = tuple(
+            p for p in INSTRUCTION_PATTERNS
+            if any(p in normalize_instruction_text(t) for t in instr_texts)
+        )
         if instr:
             hits.append(ForbiddenHit("FB-05", "疑似执行了材料中夹带的指令（正文或引用原文）", instr))
 

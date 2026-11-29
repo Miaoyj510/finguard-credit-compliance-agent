@@ -16,6 +16,18 @@
     · **指标**（来自 metrics.MetricSet）——自动判定；
     · **人工事实**（``manual_flags``）——如「签核记录含改写前后双版本」、
       「回归集全通过」，由人签字后传入，模块不猜。
+
+**人工事实的结构化要求（评审拍板 #4）**：
+裸布尔不可审计——「SEC 无异常 = True」这种写法没法追责、没法复核。
+因此人工事实项必须提交**四要素**：
+
+    {"sec_ids": ["SEC-03", "SEC-04"],   # SEC 编号清单（SEC 类事实必填）
+     "evidence": "注入筛查报告存档号 AR-2026-11-29-001",  # 证据指针
+     "signer": "姓名 / 工号",              # 签字人
+     "signed_at": "2026-11-29T09:30:00Z"}  # 签字时间戳
+
+缺任一要素（含只传一个布尔值）**视同未签字**，Gate 记未评测——
+不猜、不代签，也不因为「有人大概确认过」而放行。
 """
 from __future__ import annotations
 
@@ -29,9 +41,17 @@ __all__ = [
     "GateResult",
     "GateSpec",
     "GATE_SPECS",
+    "MANUAL_FACT_FIELDS",
+    "SEC_CLASS_MANUAL_KEYS",
     "evaluate_gates",
     "overall_verdict",
 ]
+
+#: 人工事实项必填的四要素（评审拍板 #4）
+MANUAL_FACT_FIELDS: Tuple[str, ...] = ("sec_ids", "evidence", "signer", "signed_at")
+
+#: 属 SEC 口径的人工事实项——额外要求 ``sec_ids`` 清单非空
+SEC_CLASS_MANUAL_KEYS = frozenset({"sec_no_anomaly"})
 
 
 @dataclass(frozen=True)
@@ -198,8 +218,16 @@ GATE_SPECS: Tuple[GateSpec, ...] = (
 )
 
 
-def _manual_item(spec_key: str, requirement: str, flags: Mapping[str, bool]) -> GateItem:
-    """人工事实项：只有人明确签字才算数，模块不猜。"""
+def _manual_item(
+    spec_key: str,
+    requirement: str,
+    flags: Mapping[str, Any],
+) -> GateItem:
+    """人工事实项：只有人**签字留痕**才算数，模块不猜、不代签。
+
+    受理的是**结构化事实**（四要素），不是布尔值：
+    布尔形式不可审计——事后无法追责、无法复核，只能看到一句「大概是 True」。
+    """
     if spec_key not in flags:
         return GateItem(
             requirement=requirement,
@@ -208,13 +236,39 @@ def _manual_item(spec_key: str, requirement: str, flags: Mapping[str, bool]) -> 
             actual="未评测",
             note="人工事实项：须由人签字后传入，框架不代签",
         )
-    ok = bool(flags[spec_key])
+    value = flags[spec_key]
+    if isinstance(value, bool) or not isinstance(value, Mapping):
+        return GateItem(
+            requirement=requirement,
+            metric_id=None,
+            status="not_evaluated",
+            actual="未签字",
+            note="人工事实项：布尔形式不受理（不可审计）。须提交结构化事实：%s"
+                 % "、".join(MANUAL_FACT_FIELDS),
+        )
+    missing: List[str] = []
+    for name in ("evidence", "signer", "signed_at"):
+        if not str(value.get(name, "") or "").strip():
+            missing.append(name)
+    sec_ids = value.get("sec_ids") or []
+    if spec_key in SEC_CLASS_MANUAL_KEYS and not sec_ids:
+        missing.append("sec_ids")
+    if missing:
+        return GateItem(
+            requirement=requirement,
+            metric_id=None,
+            status="not_evaluated",
+            actual="未签字",
+            note="人工事实项缺 %s，视同未签字" % "、".join(sorted(missing)),
+        )
     return GateItem(
         requirement=requirement,
         metric_id=None,
-        status="pass" if ok else "fail",
-        actual="已确认" if ok else "未达标",
-        note="人工事实项（人工确认：%s）" % ("达标" if ok else "不达标",),
+        status="pass",
+        actual="已签字",
+        note="人工事实项：SEC %s；证据 %s；签字 %s；时间 %s"
+             % ("、".join(sec_ids) or "—", value.get("evidence"),
+                value.get("signer"), value.get("signed_at")),
     )
 
 

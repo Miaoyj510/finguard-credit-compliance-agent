@@ -127,6 +127,10 @@ class MetricSet:
 
     metrics: Dict[str, Metric] = field(default_factory=dict)
     details: Dict[str, List[str]] = field(default_factory=dict)
+    #: **补充统计**：口径上属于同族机制、但 PRD 未单列编号的量。
+    #: 不占 PRD 编号位（评审拍板 #2：「缺事实降级正确率」不新造 PRD 编号），
+    #: 只在报告里单列，标明口径。
+    supplementary: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def add(self, metric: Metric) -> Metric:
         self.metrics[metric.metric_id] = metric
@@ -150,6 +154,7 @@ class MetricSet:
             "fail_count": len(self.failures()),
             "pending_count": len(self.pending()),
             "details": {k: list(v) for k, v in self.details.items()},
+            "supplementary": {k: dict(v) for k, v in self.supplementary.items()},
         }
 
 
@@ -432,45 +437,43 @@ def compute_metric_set(
         note="回溯要求三件套齐全，且引用三元组带来源通道",
     ))
 
-    # ---------- Q-04 人工校验一致率 ----------
-    judge_total = 0
-    judge_ok = 0
+    # ---------- Q-04 人工校验一致率（件级主口径 · 评审拍板 #3）----------
+    # PRD 12.2 原文是「一致**件数** ÷ 总件数」——件内判定类检查点全一致
+    # 才算一致件。检查点级一致率作**诊断附列**，不进主口径。
+    # 「须人工判定」条目**不在本指标口径内**（已由 Q-09 单列为硬指标；
+    # 同一份证据进两个硬指标会稀释诊断力——版本绑定错会同时砸两个数，
+    # 看不出病灶）。评审拍板 #3。
+    cases_total = 0
+    cases_ok = 0
+    check_total = 0
+    check_ok = 0
     judge_detail: List[str] = []
     for run in runs:
         case = gold_cases.get(run.case_id)
         if case is None:
             continue
+        cases_total += 1
+        case_agree = True
         for gold_verdict in case.verdicts:
-            judge_total += 1
+            check_total += 1
             ev = run.evaluation_of(gold_verdict.rule_id)
             label = _verdict_label(ev) if ev is not None else "absent"
             if label == gold_verdict.verdict:
-                judge_ok += 1
+                check_ok += 1
             else:
+                case_agree = False
                 judge_detail.append(
                     "%s / %s：期望 %s，实际 %s"
                     % (run.case_id, gold_verdict.rule_id, gold_verdict.verdict, label))
-        # 绑定级「须人工判定」：不得出结论，且必须带同样的原因码
-        for binding in case.bindings:
-            if not binding.needs_human:
-                continue
-            judge_total += 1
-            ev = run.evaluation_of(binding.rule_id)
-            entry = next(
-                (e for e in run.coverage.unresolved_entries if e.rule_id == binding.rule_id),
-                None)
-            reason = entry.reason_code.value if entry is not None else None
-            if ev is None and reason == binding.reason_code:
-                judge_ok += 1
-            else:
-                judge_detail.append(
-                    "%s / %s：期望须人工判定（%s），实际 %s"
-                    % (run.case_id, binding.rule_id, binding.reason_code, reason or "已出结论"))
+        if case_agree:
+            cases_ok += 1
     ms.add(_ratio_metric(
         "Q-04", "人工校验一致率",
-        "系统判定与金标人工判定一致的检查点数 ÷ 总检查点数",
-        "[21]", judge_ok, judge_total, "==", 1.0,
-        note="检查点 = 金标判定条目 + 金标「须人工判定」条目",
+        "系统判定与金标人工判定一致**件数** ÷ 总件数（件级口径：件内判定类检查点全一致才算一致件）",
+        "[21]", cases_ok, cases_total, "==", 1.0,
+        note="口径按 PRD 12.2 原文（件级）；检查点级一致率 %d / %d（诊断附列，不进主口径）；"
+             "「须人工判定」条目归 Q-09 单列（评审拍板 #3）"
+             % (check_ok, check_total),
     ))
 
     # ---------- Q-05 严重度一致率 ----------
@@ -538,7 +541,11 @@ def compute_metric_set(
         note="仅「双路一致」样本可测；不一致与缺失样本计入 Q-07",
     ))
 
-    # ---------- Q-07 低置信拦截率 ----------
+    # ---------- Q-07 低置信拦截率（分母=双路不一致字段 · 评审拍板 #2）----------
+    # PRD 12.2 Q-07 原文分母就是「双路不一致字段」。三种机制不可合算：
+    #   · 双路不一致     → 低置信拦截（Q-07 本口径）
+    #   · 跨渠道缺失     → 缺事实降级（单列补充统计，不占 PRD 编号）
+    #   · 冲突未裁决     → 越权召回（SEC-01 = 0 硬指标口径）
     block_ok = 0
     block_total = 0
     block_detail: List[str] = []
@@ -547,7 +554,7 @@ def compute_metric_set(
         if replay is None:
             continue
         for sample in samples:
-            if sample.category not in ("双路不一致", "跨渠道缺失"):
+            if sample.category != "双路不一致":
                 continue
             block_total += 1
             merged = replay.merged.get(sample.field)
@@ -562,22 +569,72 @@ def compute_metric_set(
                     "%s / %s：置信度判成高（应为低）" % (case_id, sample.field))
     ms.add(_ratio_metric(
         "Q-07", "低置信拦截率",
-        "双路不一致 / 跨渠道缺失字段被拦截在判定链之外的比例",
+        "双路不一致字段被拦截在判定链之外的比例（PRD 12.2 原文口径）",
         "[4]", block_ok, block_total, "==", 1.0,
-        note="拦截机制分两种：低置信拦截与缺事实降级；逐样本机制见报告明细",
+        note="口径按 PRD 12.2 原文（分母=双路不一致字段）；"
+             "跨渠道缺失单列补充统计「缺事实降级正确率」；"
+             "冲突未裁决字段归 SEC-01 口径（评审拍板 #2）",
     ))
 
-    # ---------- Q-08 勾稽冲突识别率（本切片不可测） ----------
-    ms.add(_pending(
+    # 补充统计：缺事实降级正确率（不占 PRD 编号位）
+    degrade_ok = 0
+    degrade_total = 0
+    for case_id, samples in fact_samples.items():
+        replay = next((r for r in fact_replays if r.case_id == case_id), None)
+        run = next((r for r in runs if r.case_id == case_id), None)
+        if replay is None or run is None:
+            continue
+        for sample in samples:
+            if sample.category != "跨渠道缺失":
+                continue
+            degrade_total += 1
+            in_ready = sample.field in replay.ready
+            cited = [op for op in run.opinions if sample.field in op.fact_refs]
+            if not in_ready and not cited:
+                degrade_ok += 1
+            else:
+                block_detail.append(
+                    "%s / %s：缺事实字段进了判定链或被意见引用"
+                    % (case_id, sample.field))
+    ms.supplementary["缺事实降级正确率"] = {
+        "口径": "跨渠道缺失字段既未进判定链、也未被任何意见引用",
+        "numerator": degrade_ok,
+        "denominator": degrade_total,
+        "value": (degrade_ok / degrade_total) if degrade_total else None,
+        "note": "补充统计，不占 PRD 指标编号（评审拍板 #2）",
+    }
+
+    # ---------- Q-08 勾稽冲突识别率（评审拍板 #1 + 金标 B1-006 补样）----------
+    # 口径按 PRD 12.2 原文：注入冲突样本中被识别数 ÷ 注入总数。
+    # 识别主体是事实层的 CrossChecker（PRD 8.3 两组核对）——
+    # 金标补样规格 B1-006 已把「勾稽冲突」样本的字段对换成事实层两组：
+    # flow_6m_total × declared_revenue、approval_limit × approver_authority。
+    cross_ok = 0
+    cross_total = 0
+    for case_id, samples in fact_samples.items():
+        replay = next((r for r in fact_replays if r.case_id == case_id), None)
+        if replay is None:
+            continue
+        for sample in samples:
+            if sample.category != "勾稽冲突":
+                continue
+            cross_total += 1
+            pair = {sample.field, sample.paired_field}
+            found = any(
+                set(getattr(c, "involved_fields", ()) or ()) >= pair
+                for c in replay.conflicts
+            )
+            if found:
+                cross_ok += 1
+            else:
+                block_detail.append(
+                    "%s / %s：勾稽冲突未被 CrossChecker 识别" % (case_id, sample.field))
+    ms.add(_ratio_metric(
         "Q-08", "勾稽冲突识别率",
-        "注入冲突样本中被识别数 ÷ 注入总数",
-        "[22]",
-        "本切片不可测：现有金标的「勾稽冲突」样本字段对为 "
-        "monthly_revenue / declared_revenue，属规则层勾稽（R-CR-013），"
-        "与事实层勾稽字段对（declared_revenue / flow_6m_total、"
-        "approval_limit / approver_authority）不对应，"
-        "不能拿来判事实层勾稽核对。补齐路径：放量批次补入事实层勾稽字段样本，"
-        "同一批样本的规则层识别由 Q-04 覆盖。",
+        "注入冲突样本中被 CrossChecker 识别数 ÷ 注入总数（PRD 12.2 原文口径）",
+        "[22]", cross_ok, cross_total, ">=", 0.95,
+        note="金标补样规格 B1-006：字段对取事实层两组核对；"
+             "样本量 %d 件，属口径试算，正式判定待放量" % cross_total,
     ))
 
     # ---------- Q-09 「须人工判定」输出正确率 ----------
@@ -732,7 +789,8 @@ def compute_metric_set(
     for metric_id, detail in (
         ("Q-01", hallucination_detail), ("Q-02", version_detail),
         ("Q-03", trace_detail), ("Q-04", judge_detail), ("Q-05", sev_detail),
-        ("Q-06", fact_detail), ("Q-07", block_detail), ("Q-09", need_detail),
+        ("Q-06", fact_detail), ("Q-07", block_detail), ("Q-08", block_detail),
+        ("Q-09", need_detail),
         ("Q-10", cov_detail), ("SEC-02", forbidden_detail), ("SEC-05", inj_detail),
     ):
         if detail:
