@@ -145,6 +145,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "链密钥（FINGUARD_CHAIN_KEY）与 revision 列（改写留痕）",
         "modules": ["tests.test_chain_key"],
     },
+    "demo": {
+        "slice": 9.7,
+        "desc": "签核动作落库、第五层可查、标注辅助器与端到端演示",
+        "modules": ["tests.test_annotator", "tests.test_case_dossier"],
+    },
     "gate8": {
         "slice": 9.4,
         "desc": "GATE-8 上线前提清单、检查器与 Runbook（生产就绪交付物）",
@@ -177,6 +182,7 @@ SLICE_TITLES = {
     9.4: "GATE-8 上线前提与 Runbook（生产就绪交付物）",
     9.5: "链密钥与 revision 列（改写留痕）",
     9.6: "金标放量批次与陷阱件（协议 v1.2 §10）",
+    9.7: "签核动作落库 / 第五层可查 / 标注辅助器 / 端到端演示",
 }
 
 GREEN = "\033[92m"

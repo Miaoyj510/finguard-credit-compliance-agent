@@ -120,10 +120,16 @@ def expected_labels_from_truth(case):
             "missing_fact_fields": missing,
             "trap_kind": trap.get("kind", ""),
         }
+    # §3.2（协议 v1.3）：本字段问「这条规则**能否在本案直接判定**」——
+    # engaged 规则里只要有一条不能直接判定（版本歧义 / 缺要素），即为「不同意」。
+    # ⚠ 与协议 v1.3 §3.2 同步：早期版本对普通件一律「同意」，
+    #   会让「版本歧义 → 不同意」的期望（§10 陷阱件）自相矛盾。
+    not_directly = [r for r in applicable if r.get("coverage") == "未判定"]
     return {
         "fact_recognition_ok": "缺漏" if missing else "对",
-        "rule_applicability": "同意",
+        "rule_applicability": "不同意" if not_directly else "同意",
         "missing_fact_fields": missing,
+        "not_directly_rules": [r.get("rule_id") for r in not_directly],
     }
 
 

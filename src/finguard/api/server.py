@@ -407,6 +407,31 @@ class ApiApp:
             "usable_for_audit": result.usable_for_audit,
         }
 
+    def _h_GET_api_cases_case_id_signatures(self, params, args, body=None, principal=None):
+        """第五层（L5 人审签核层）：签核 / 退回 / 升级 / 改写留痕。"""
+        from ..storage.dossier import DossierLayer
+
+        case_id = params["case_id"]
+        dossier = self.repository.load_dossier(case_id)
+        snapshot = None
+        for layer in dossier.layers():
+            if layer.layer is DossierLayer.L5:
+                snapshot = layer
+                break
+        if snapshot is None:
+            raise ApiError("案件签核留痕不存在：%s" % case_id, 404)
+        gates = dict(snapshot.payload.get("gates") or {})
+        verified = sum(1 for g in gates.values()
+                       if g.get("signed_with_identity_token"))
+        signed = sum(1 for g in gates.values() if g.get("signed_at"))
+        return {
+            "case_id": case_id,
+            "gates": gates,
+            "stage_trail": list(snapshot.payload.get("stage_trail") or ()),
+            "identity_verified": verified,
+            "identity_unverified": max(0, signed - verified),
+        }
+
     def _h_GET_api_knowledge_search(self, params, args, body=None, principal=None):
         query = (args.get("q") or "").strip()
         if not query:

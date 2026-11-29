@@ -189,7 +189,16 @@ class Harness:
         return target
 
     # ---------------- 闸门动作 ----------------
-    def sign_gate(self, gate_id: str, *, signer: Signer, note: str = "") -> GateRecord:
+    def sign_gate(
+        self,
+        gate_id: str,
+        *,
+        signer: Signer,
+        note: str = "",
+        sign_token: Optional[str] = None,
+        verifier: Optional[Any] = None,
+        case_id: Optional[str] = None,
+    ) -> GateRecord:
         """签核放行。**只有这里能产生 APPROVED**。
 
         被拒的签核尝试同样要留事件（PRD SEC-04「被拒次数须完整记录」、
@@ -204,7 +213,14 @@ class Harness:
             )
         now = self._now()
         try:
-            record.sign(signer, now, case_type=self.case.case_type)
+            # 签核令牌（切片 9.5）：**真实签核路径也要能带上**——
+            # 此前只有直接调用 GateRecord.sign 的路径能传，编排器这一层传不下去，
+            # 于是线上「身份已核验」永远记成 False。
+            record.sign(
+                signer, now, case_type=self.case.case_type,
+                sign_token=sign_token, verifier=verifier,
+                case_id=case_id or self.case.case_id,
+            )
         except GateSignError as exc:
             self._counters["sign_rejections"] += 1
             self._log_event(
