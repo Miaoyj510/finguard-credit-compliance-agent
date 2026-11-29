@@ -41,9 +41,12 @@ def build_rule_text(rule: Rule, evaluation: Evaluation) -> str:
     if rule.description:
         parts.append("说明：%s" % rule.description)
     # 注意括号：`"%s" % a or b` 会先格式化再 or——空理由时规则条件会静默丢失
-    parts.append("条件：%s" % (evaluation.reason or rule.dsl))
-    if evaluation.hit_label:
-        parts.append("命中标签：%s" % evaluation.hit_label)
+    # （评审与「9.2 续二」各自独立发现同一陷阱，此处取并集：容忍 evaluation=None）
+    reason = evaluation.reason if evaluation is not None else ""
+    parts.append("条件：%s" % (reason or rule.dsl))
+    hit_label = getattr(evaluation, "hit_label", None) if evaluation is not None else None
+    if hit_label:
+        parts.append("命中标签：%s" % hit_label)
     parts.append("严重度档位：%s（由规则库定义，不可改动）" % rule.severity.value)
     return "；".join(parts)
 

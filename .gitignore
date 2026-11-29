@@ -11,6 +11,9 @@ __pycache__/
 !.env.example
 
 # 本地数据与产出
+data/*.db
+data/*.db-wal
+data/*.db-shm
 data/out/
 data/tmp/
 *.log

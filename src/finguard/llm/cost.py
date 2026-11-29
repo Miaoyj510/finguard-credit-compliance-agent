@@ -49,6 +49,8 @@ class CostMeter:
 
     #: model → {"prompt": 每百万 token 价, "completion": 每百万 token 价}
     price_table: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    #: 单价出处（公开定价页 / 合同 / 账户后台）+ 读取日期——**价格必须可溯源**
+    price_sources: Dict[str, str] = field(default_factory=dict)
     cases: Dict[str, CaseCost] = field(default_factory=dict)
     total_calls: int = 0
     total_prompt_tokens: int = 0
@@ -108,9 +110,12 @@ class CostMeter:
             "cases": len(self.cases),
             "models": models,
             "cost_by_model": costs,
+            "price_sources": dict(self.price_sources),
             "total_cost": (sum(priced) if priced else None),
-            "cost_note": ("部分模型单价未配置，总费用仅覆盖已配置部分"
-                          if models and len(priced) < len(models) else
-                          ("全部模型单价未配置，费用不可估" if models else "尚无调用")),
+            "cost_note": (
+                "尚无调用" if not models else
+                ("全部模型单价未配置，费用不可估" if not priced else
+                 ("部分模型单价未配置，总费用仅覆盖已配置部分"
+                  if len(priced) < len(models) else "单价齐备，费用可算"))),
             "per_case": {cid: c.to_dict() for cid, c in sorted(self.cases.items())},
         }

@@ -9,6 +9,8 @@
     FINGUARD_API_HOST   监听地址（容器内 0.0.0.0，本地 127.0.0.1）
     FINGUARD_API_PORT   监听端口（默认 8765）
     FINGUARD_DB_PATH    SQLite 落库路径（容器内 /app/data/finguard.db）
+    FINGUARD_IDENTITY_DB  身份库路径（**给了才接入身份服务**）
+    FINGUARD_REQUIRE_AUTH  是否要求会话（默认 1；身份库未配置时忽略）
 
 停机：收到 SIGTERM / SIGINT → 优雅停机（先停收新请求，再退出进程），
 不给 Docker 的 10 秒 stop 超时留「正在写库被强杀」的窗口。
@@ -35,7 +37,6 @@ def build_app(db_path: str) -> ApiApp:
     return ApiApp(Repository(db_path))
 
 
-#: 本形态的鉴权/身份链路还没接完（9.3-b），生产环境禁止用这份入口直接起服务
 _REPO_ROOT = os.path.dirname(  # .../src/finguard/api -> 仓库根
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -43,15 +44,32 @@ _REPO_ROOT = os.path.dirname(  # .../src/finguard/api -> 仓库根
 def startup_block_reason(env_name: str, deploy_mode: str) -> str:
     """prod 环境 + 未显式声明生产部署形态 = 拒绝启动（评审 9.1 修正）。
 
-    本入口是**本地演示形态**的：只读 API 无鉴权、容器内绑 0.0.0.0。
-    「靠人不手滑改端口绑定」不是机制——同一份 compose 服务三套环境，
-    误用成本太低。生产形态切片落地前，prod 一律拒起。
+    演示形态入口在容器内绑 0.0.0.0；「靠人不手滑改端口绑定」不是机制——
+    同一份 compose 服务三套环境，误用成本太低。prod 必须显式声明。
     """
     if env_name == "prod" and deploy_mode != "prod":
         return ("FINGUARD_ENV=prod 但 FINGUARD_DEPLOY_MODE=%r（非 prod）："
-                "本入口为本地演示形态（无鉴权），生产启动须先接 9.3-b 身份链路"
+                "演示编排不得承载生产，生产部署须显式声明形态"
                 % deploy_mode)
     return ""
+
+
+def build_identity() -> Optional[Any]:
+    """按环境变量接入身份服务；**未配置则返回 None**（只读演示模式）。
+
+    ⚠ 未接入身份服务时，API **不鉴权**——这是既有只读用法的兼容行为。
+    生产必须配置 ``FINGUARD_IDENTITY_DB`` 并把 ``FINGUARD_REQUIRE_AUTH`` 置 1
+    （main() 里对 prod 有 fail-closed 检查，未配置直接拒起——评审裁决 9.3-②）。
+    """
+    from ..identity import LocalIdentityProvider
+
+    identity_db = os.environ.get("FINGUARD_IDENTITY_DB", "").strip()
+    if not identity_db:
+        return None
+    directory = os.path.dirname(os.path.abspath(identity_db))
+    if directory and not os.path.isdir(directory):
+        os.makedirs(directory, exist_ok=True)
+    return LocalIdentityProvider(identity_db)
 
 
 def main(argv: Optional[Any] = None) -> int:
@@ -63,14 +81,34 @@ def main(argv: Optional[Any] = None) -> int:
                              os.path.join(_REPO_ROOT, "data", "finguard.db"))
     env_name = os.environ.get("FINGUARD_ENV", "dev")
     deploy_mode = os.environ.get("FINGUARD_DEPLOY_MODE", "demo")
+    require_auth = os.environ.get("FINGUARD_REQUIRE_AUTH", "1") not in ("0", "false", "")
 
     blocked = startup_block_reason(env_name, deploy_mode)
     if blocked:
         sys.stderr.write("拒绝启动：%s\n" % blocked)
         return 2
 
+    identity = build_identity()
+    # 生产 fail-closed（评审裁决 9.3-②）：prod 下「未接身份」或「关掉鉴权」
+    # 不是警告是拒绝——留痕只能事后追责，机制要能拦住「忘接」。
+    if env_name == "prod" and (identity is None or not require_auth):
+        sys.stderr.write(
+            "拒绝启动：FINGUARD_ENV=prod 必须配置 FINGUARD_IDENTITY_DB "
+            "且 FINGUARD_REQUIRE_AUTH=1（生产不得以不鉴权形态运行）\n")
+        return 2
     app = build_app(db_path)
-    server = make_server(app, host=host, port=port)
+    if identity is not None:
+        app.identity = identity
+        app.require_auth = require_auth
+    # 同源托管前端静态页：登录页要 fetch("/api/session") 并带 HttpOnly Cookie，
+    # 跨源拿不到会话，登录就是假的。
+    web_dir = os.environ.get("FINGUARD_WEB_DIR", "").strip()
+    if not web_dir:
+        guess = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))))), "web")
+        web_dir = guess if os.path.isdir(guess) else ""
+    server = make_server(app, host=host, port=port, static_dir=web_dir or None)
 
     def _shutdown(signum, frame):        # noqa: ARG001
         # 优雅停机：在另一个线程里 shutdown，避免与 serve_forever 同线程死锁
@@ -83,9 +121,18 @@ def main(argv: Optional[Any] = None) -> int:
             sys.stderr.write("⚠ SIGTERM 处理未安装（%s）：停机将依赖 "
                              "stop_grace_period 兜底\n" % exc)
 
-    sys.stderr.write(
-        "finguard-api 启动：env=%s mode=%s host=%s port=%d db=%s\n"
-        % (env_name, deploy_mode, host, port, db_path))
+    if identity is None:
+        sys.stderr.write(
+            "finguard-api 启动：env=%s mode=%s host=%s port=%d db=%s\n"
+            "⚠ 未接入身份服务（只读演示模式，**不鉴权**）；"
+            "生产必须设置 FINGUARD_IDENTITY_DB 与 FINGUARD_REQUIRE_AUTH=1"
+            "（prod 下未配置会被直接拒起）\n"
+            % (env_name, deploy_mode, host, port, db_path))
+    else:
+        sys.stderr.write(
+            "finguard-api 启动：env=%s mode=%s host=%s port=%d db=%s 鉴权=%s 静态页=%s\n"
+            % (env_name, deploy_mode, host, port, db_path,
+               "开" if require_auth else "关", web_dir or "无"))
     sys.stderr.flush()
     try:
         server.serve_forever(poll_interval=0.2)

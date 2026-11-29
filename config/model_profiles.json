@@ -1,6 +1,6 @@
 {
   "default_profile": "dev",
-  "_note": "模型档位配置（PRD 7.6.7 选型轴① · 7.7.1 三环境隔离）。三套环境共用这一份定义，靠 profile id 区分。默认全部 enabled=false：没有显式开关与密钥时，系统走模板理由（L-2），不发任何请求。model 与 price_per_million 留空——须按云服务方当前可用模型列表与合同单价填写，不杜撰。",
+  "_note": "模型档位配置（PRD 7.6.7 选型轴① · 7.7.1 三环境隔离）。三套环境共用这一份定义，靠 profile id 区分。默认全部 enabled=false：没有显式开关与密钥时，系统走模板理由（L-2），不发任何请求。model 与 price_per_million 留空——须按云服务方当前可用模型列表与合同单价填写，不杜撰。 模型与单价均按**实测 / 公开定价**填写：默认模型 MiniMax-M3.1-Flash（公开定价最全、最便宜、实测中文表述正确）；备模型 MiniMax-M3。MiniMax-M2.5 实测可用但**公开定价页未列**（单次成本不可估）且输出偏英文，故不作默认。单价以公开定价页为准，账户实际合同价如有差异需另行核对——price_source / price_checked_at 记录出处与读取日期。",
   "profiles": [
     {
       "profile_id": "dev",
@@ -8,11 +8,18 @@
       "note": "本地开发：显式设置 FINGUARD_LLM_ENABLED=1 且配置 MINIMAX_API_KEY 后方可调用；数据 100% 合成。",
       "primary": {
         "provider": "minimax",
-        "model": "",
+        "model": "MiniMax-M3.1-Flash",
         "timeout": 30.0,
         "max_retries": 1,
         "egress_profile": "minimal",
-        "price_per_million": null
+        "price_per_million": {
+          "prompt": 1.0,
+          "completion": 4.0,
+          "cache_read": 0.1
+        },
+        "price_source": "MiniMax 开放平台公开定价页 https://platform.minimaxi.com/document/price",
+        "price_checked_at": "2026-11-29",
+        "price_note": "公开定价（标准服务）：输入 1.00 / 输出 4.00 / 缓存读取 0.10 元/百万 tokens"
       },
       "fallback": null
     },
@@ -22,11 +29,18 @@
       "note": "预发：独立测试密钥与独立配额；压测、灰度、回滚演练先在这里做。",
       "primary": {
         "provider": "minimax",
-        "model": "",
+        "model": "MiniMax-M3.1-Flash",
         "timeout": 30.0,
         "max_retries": 1,
         "egress_profile": "minimal",
-        "price_per_million": null
+        "price_per_million": {
+          "prompt": 1.0,
+          "completion": 4.0,
+          "cache_read": 0.1
+        },
+        "price_source": "MiniMax 开放平台公开定价页 https://platform.minimaxi.com/document/price",
+        "price_checked_at": "2026-11-29",
+        "price_note": "公开定价（标准服务）：输入 1.00 / 输出 4.00 / 缓存读取 0.10 元/百万 tokens"
       },
       "fallback": null
     },
@@ -36,19 +50,33 @@
       "note": "生产：TB-11 云服务方数据条款闭环 + 机构变更审批后，由运维显式开启；密钥不落盘（PRD 7.7.1 / 11.2）。",
       "primary": {
         "provider": "minimax",
-        "model": "",
+        "model": "MiniMax-M3.1-Flash",
         "timeout": 30.0,
         "max_retries": 2,
         "egress_profile": "minimal",
-        "price_per_million": null
+        "price_per_million": {
+          "prompt": 1.0,
+          "completion": 4.0,
+          "cache_read": 0.1
+        },
+        "price_source": "MiniMax 开放平台公开定价页 https://platform.minimaxi.com/document/price",
+        "price_checked_at": "2026-11-29",
+        "price_note": "公开定价（标准服务）：输入 1.00 / 输出 4.00 / 缓存读取 0.10 元/百万 tokens"
       },
       "fallback": {
         "provider": "minimax",
-        "model": "",
+        "model": "MiniMax-M3",
         "timeout": 30.0,
         "max_retries": 1,
         "egress_profile": "minimal",
-        "price_per_million": null
+        "price_per_million": {
+          "prompt": 4.2,
+          "completion": 16.8,
+          "cache_read": 0.84
+        },
+        "price_source": "MiniMax 开放平台公开定价页 https://platform.minimaxi.com/document/price",
+        "price_checked_at": "2026-11-29",
+        "price_note": "公开定价（标准服务，≤512k 输入 tokens）：输入 4.20 / 输出 16.80 / 缓存读取 0.84 元/百万 tokens（页面另标「永久五折」2.10 / 8.40 / 0.42；优先服务为标准价 ×1.5）"
       }
     }
   ]

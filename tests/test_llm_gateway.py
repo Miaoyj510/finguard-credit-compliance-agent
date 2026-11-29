@@ -22,7 +22,11 @@ from finguard.agents.auditor import Auditor
 from finguard.domain.enums import CoverageFlag, Severity, Verdict
 from finguard.domain.rule import Rule
 from finguard.facts.models import Confidence, FactField, FactSet, SourceChannel
-from finguard.llm.config import load_registry, price_table_from_registry
+from finguard.llm.config import (
+    load_registry,
+    price_sources_from_registry,
+    price_table_from_registry,
+)
 from finguard.llm.cost import CostMeter
 from finguard.llm.egress import EGRESS_PROFILES, EgressGuard, MaskRegistry
 from finguard.llm.fallback import (
@@ -172,6 +176,63 @@ class TestMiniMaxProvider(unittest.TestCase):
         provider = self._provider(transport)
         with self.assertRaises(ProviderUnavailable):
             provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+
+    def test_原生端点的status_code被识别(self):
+        """实测结构：{"base_resp": {"status_code": 2069, "status_msg": "..."}}。"""
+        def transport(payload, headers, timeout):
+            return {"base_resp": {"status_code": 2069,
+                                  "status_msg": 'The model "X" is no longer available.'}}
+
+        provider = self._provider(transport)
+        with self.assertRaises(ProviderUnavailable) as ctx:
+            provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertIn("2069", str(ctx.exception))
+
+    def test_OpenAI兼容端点的错误结构被识别(self):
+        """实测结构：{"type": "error", "error": {"message": "..."}}。"""
+        def transport(payload, headers, timeout):
+            return {"type": "error",
+                    "error": {"type": "not_found_error", "message": "model not found",
+                              "http_code": "404"}}
+
+        provider = self._provider(transport)
+        with self.assertRaises(ProviderUnavailable) as ctx:
+            provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertIn("model not found", str(ctx.exception))
+
+    def test_推理模型只回推理过程时报错并提示调大max_tokens(self):
+        """实测：推理型模型（M2.5）会先出 reasoning_content；预算被推理吃光时没有正文。"""
+        def transport(payload, headers, timeout):
+            return {"base_resp": {"status_code": 0, "status_msg": ""},
+                    "model": "MiniMax-M2.5",
+                    "choices": [{"message": {
+                        "content": "",
+                        "reasoning_content": "先想一想……",
+                        "reasoning_details": []}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 16}}
+
+        provider = self._provider(transport)
+        with self.assertRaises(ProviderInvalidResponse) as ctx:
+            provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertIn("max_tokens", str(ctx.exception))
+
+    def test_推理模型的正文与用量可解析(self):
+        def transport(payload, headers, timeout):
+            return {"base_resp": {"status_code": 0, "status_msg": ""},
+                    "model": "MiniMax-M2.5",
+                    "choices": [{"message": {
+                        "content": "  触发规则。  ",
+                        "reasoning_content": "推理过程",
+                        "reasoning_details": []}}],
+                    "usage": {"prompt_tokens": 204, "completion_tokens": 29,
+                              "completion_tokens_details": {"reasoning_tokens": 24}}}
+
+        provider = self._provider(transport)
+        response = provider.chat(LLMRequest(messages=({"role": "user", "content": "x"},)))
+        self.assertEqual(response.text, "触发规则。")
+        self.assertEqual(response.prompt_tokens, 204)
+        self.assertEqual(response.completion_tokens, 29)
+        self.assertEqual(response.model, "MiniMax-M2.5")
 
 
 # ---------------------------------------------------------------- 熔断降级
@@ -560,9 +621,31 @@ class TestCostAndConfig(unittest.TestCase):
                              "%s 档位默认应当关闭" % profile_id)
         self.assertEqual(registry.default_profile, "dev")
 
-    def test_单价表来自配置且未配即为空(self):
+    def test_单价表来自配置且带出处(self):
+        """单价必须**可溯源**：有价、有出处、有读取日期。"""
         registry = load_registry()
-        self.assertEqual(price_table_from_registry(registry), {})
+        table = price_table_from_registry(registry)
+        self.assertTrue(table, "配置里应有单价")
+        for model, price in table.items():
+            self.assertIn("prompt", price)
+            self.assertIn("completion", price)
+        sources = price_sources_from_registry(registry)
+        self.assertTrue(sources)
+        for model, source in sources.items():
+            self.assertTrue(source.strip(), "%s 缺单价出处" % model)
+            self.assertIn("读取日期", source)
+
+    def test_提示词带字段口径对照(self):
+        """模型曾把 monthly_revenue 说成「流水合计」——口径对照必须随提示词给出。"""
+        from finguard.llm.prompts import FIELD_GLOSSARY, build_user_prompt
+        prompt = build_user_prompt("规则 R-CR-013@3.2.0",
+                                    {"monthly_revenue": 1, "flow_6m_total": 2})
+        self.assertIn("字段口径对照", prompt)
+        self.assertIn("申报月营业收入", prompt)
+        self.assertIn("近 6 个月账户流水合计", prompt)
+        self.assertEqual(FIELD_GLOSSARY["monthly_revenue"], "申报月营业收入（月度口径）")
+        self.assertNotEqual(FIELD_GLOSSARY["monthly_revenue"],
+                            FIELD_GLOSSARY["flow_6m_total"])
 
 
 if __name__ == "__main__":
