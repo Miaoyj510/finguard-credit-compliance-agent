@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import tempfile
+import shutil
+import threading
 import unittest
 
 from finguard.agents.replay import ReplayEngine
@@ -198,3 +200,76 @@ class TestApiContract(unittest.TestCase):
         for hit in payload["hits"]:
             for banned in ("verdict", "severity", "结论", "命中"):
                 self.assertNotIn(banned, hit)
+
+
+class TestThreadedAccess(unittest.TestCase):
+    """多线程访问（切片 9.1 容器形态暴露的缺陷）。
+
+    只读 API 跑在 ``ThreadingHTTPServer`` 上，**每个请求一个线程**；
+    SQLite 连接默认禁止跨线程使用——不修就会在容器里直接 500。
+    本组断言锁住这个修复：并发读写都不许抛 ``ProgrammingError``，
+    且哈希链在并发写入后仍能整链校验。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="finguard-thread-")
+        self.path = os.path.join(self.tmp, "thread.db")
+        self.repo = Repository(self.path)
+        self.log = SqliteEventLog(self.repo)
+
+    def tearDown(self):
+        try:
+            self.repo.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_并发读写不抛跨线程错误(self):
+        errors = []
+
+        def run(index):
+            try:
+                for i in range(5):
+                    case_id = "FG-T-%02d" % index
+                    self.repo.save_case(
+                        case_id, case_type="corp_credit_review",
+                        product_type="小额经营贷", org_level="一级分行",
+                        business_date="2026-01-01", stage="S0_RECEIVED",
+                    )
+                    self.log.append(case_id, "case_received", {"i": i})
+                    self.repo.list_cases()
+                    self.log.verify()
+            except Exception as exc:          # noqa: BLE001 - 测试要收集所有异常
+                errors.append("%s: %s" % (exc.__class__.__name__, exc))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [], "并发访问抛错：%s" % errors[:3])
+
+    def test_并发写入后哈希链仍可整链校验(self):
+        errors = []
+
+        def run(index):
+            try:
+                for i in range(5):
+                    case_id = "FG-C-%02d" % index
+                    self.repo.save_case(
+                        case_id, case_type="corp_credit_review",
+                        product_type="小额经营贷", org_level="一级分行",
+                        business_date="2026-01-01", stage="S0_RECEIVED",
+                    )
+                    self.log.append(case_id, "case_received", {"i": i})
+            except Exception as exc:          # noqa: BLE001
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        result = self.log.verify()
+        self.assertTrue(result.ok, "并发写入后哈希链校验失败：%s" % result)

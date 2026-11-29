@@ -1,0 +1,16 @@
+# 构建上下文里不需要的东西（越小越快，也避免把本地数据带进镜像）
+.git
+.worktrees
+reports
+deployments
+data/out
+data/tmp
+data/external/_raw
+data/gold/pack
+data/gold/pack-b
+__pycache__
+*.py[cod]
+*.log
+.env
+.env.*
+!.env.example

@@ -137,8 +137,8 @@ SUITES: Dict[str, Dict] = {
     },
     "deploy": {
         "slice": 9.1,
-        "desc": "部署形态与生产就绪（灰度 / 回滚 / 压测）",
-        "modules": [],
+        "desc": "部署形态与生产就绪（Docker 化 / 三环境隔离 / 幂等部署 / 回滚）",
+        "modules": ["tests.test_deploy"],
     },
 }
 

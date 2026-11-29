@@ -23,6 +23,9 @@ data/external/_raw/
 # 结论以 docs/ROADMAP.md 与 docs/HANDOFF.md 的记录为准，避免仓库被产出文件淹没。
 reports/
 
+# 部署记录（切片 9.1）：本机产物，不入库；结论以 docs/HANDOFF.md 为准
+deployments/
+
 # worktree（独立工作目录，不入库）
 .worktrees/
 

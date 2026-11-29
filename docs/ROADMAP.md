@@ -31,7 +31,7 @@
 | **8.3** ✅ | 金标协议修订与 FG-C 重生成（P-1 / P-2 / P-3） | `docs/GOLD_LABELING.md`、`data/gold/ARBITRATION.md`、`scripts/build_gold_pack.py`、`scripts/compare_gold.py`、`data/gold/pack-b/`、`data/gold/labels/impl-agent.jsonl` | ☑ 协议由**拆分标注**改为**双方全量标注**（P-1） ☑ 任务包支持头段替换（`--replace-head`） ☑ FG-C 5 件顶替 FG-B 1—5 号位（P-3 裁决选项①） ☑ 旧 5 行标注作废保留且**不参与一致率** ☑ **盲标声明**留痕（标注期间技术真值移出工作树） ☑ P-2 缓解写入协议（真值删除 + 声明 + 仲裁人侧比对） ☑ 单边真值比对 5 / 5 | 12.3 评测集口径、13.1 B 线、ARBITRATION B1-003~005 | `gold`（23 项） |
 | **9.2** ✅ | 模型网关与云端接入（选型轴①） | `llm/`（provider / minimax / egress / fallback / cost / prompts / writer）、`config/model_profiles.json`、`.env.example` | ☑ 提供方接口可替换（换实现只加一个类） ☑ **无密钥不发请求**（默认三档全关） ☑ 出域白名单外字段外发数 = 0 ☑ 客户标识掩码 + 制度片段注入剥离 ☑ 熔断 + 三级降级（L1 模型 → L2 模板 → L3 人工主导） ☑ 降级不改判定（严重度与引用仍来自代码） ☑ 模型写结论词 → 意见被 FB-01 拦截 ☑ 成本计量（单价未配即报「未配置」，不猜） | 7.6.7 选型轴①、7.7.1、11.2 出域、12.2.4 C-02/C-06/C-07、TR-1 | `llm`（31 项） |
 | **9.0** ✅ | 持久化落库与只读 API | `storage/persistence.py`、`api/contracts.py`、`api/server.py` | ☑ 案件/事件/卷宗/意见落 SQLite ☑ 跨进程哈希链可整链重算 ☑ 落库被篡改可检出并定位 ☑ 回放引擎零改动（鸭子类型） ☑ API 契约先行、响应形状不许漂移 ☑ 本切片只读、无写端点 | 9.4 权限三原则（只读优先）、11.3 留痕不可改写、NFR-09、7.6.3 部署形态 | `persist`（17 项） |
-| **9.1** | 部署与生产就绪 | `deploy/`、`Dockerfile`、`docker-compose.yml` | ☐ 三环境隔离 ☐ 一键部署可重复 ☐ 灰度三档 + 回滚 ≤15 分钟 ☐ 50 并发压测报告 ☐ Runbook 交付 | 7.6 / 7.7、DP-12~DP-18 | `deploy` |
+| **9.1** ✅ | 部署形态与生产就绪（**本地演示形态**） | `Dockerfile`、`docker-compose.yml`、`deploy/env/*.env`、`scripts/deploy.py`、`src/finguard/api/__main__.py` | ☑ 镜像非 root + 健康检查 + 资源上限 ☑ **三环境隔离**（项目名 / 端口 / 卷互不共享） ☑ 部署**幂等**（同 tag 重复执行无变更） ☑ 部署记录只追加、**失败不记成功** ☑ 回滚只挑「上一个成功版本」 ☑ **dry-run 不污染历史** ☑ 顺手修掉 SQLite 跨线程缺陷（容器暴露） ☐ 灰度三档 ☐ 50 并发压测 ☐ Runbook（见 GATE-8 未完成项） | 7.6.3 / 7.7.1、指标 P-11、11.3 审计 | `deploy`（22 项）+ `persist`（19 项） |
 
 ## 2. 检查点制度
 

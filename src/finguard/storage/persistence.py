@@ -18,7 +18,9 @@ import hashlib
 import io
 import json
 import os
+import functools
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -88,12 +90,25 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
 
+def _synchronized(method):
+    """给仓库方法加锁——多线程下 SQLite 访问必须串行化。"""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class Repository:
     """SQLite 仓库（案件 / 事件 / 卷宗层 / 意见）。"""
 
     def __init__(self, path: str = ":memory:") -> None:
         self.path = path
-        self._conn = sqlite3.connect(path)
+        # **跨线程使用**（切片 9.1 的容器形态：ThreadingHTTPServer 每个请求一个线程）。
+        # sqlite3 默认禁止跨线程用连接，这里显式放开，并由 _lock 串行化所有访问——
+        # 放开不等于不安全：有锁就是安全的。
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         # WAL + 外键：并发读的可见性与引用完整性
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -102,6 +117,7 @@ class Repository:
         self._conn.commit()
 
     # ---------------- 案件 ----------------
+    @_synchronized
     def save_case(
         self,
         case_id: str,
@@ -129,6 +145,7 @@ class Repository:
                  stage, body, now, now),
             )
 
+    @_synchronized
     def load_case(self, case_id: str) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
             "SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
@@ -138,11 +155,13 @@ class Repository:
         data["payload"] = json.loads(data["payload"])
         return data
 
+    @_synchronized
     def list_cases(self) -> Tuple[Dict[str, Any], ...]:
         rows = self._conn.execute(
             "SELECT * FROM cases ORDER BY business_date DESC, case_id").fetchall()
         return tuple(dict(r) for r in rows)
 
+    @_synchronized
     def update_stage(self, case_id: str, stage: str) -> None:
         with self._conn:
             self._conn.execute(
@@ -151,6 +170,7 @@ class Repository:
             )
 
     # ---------------- 事件 ----------------
+    @_synchronized
     def append_event(
         self,
         case_id: str,
@@ -171,15 +191,19 @@ class Repository:
         return Event(seq=seq, case_id=case_id, kind=kind, at=at,
                     payload=dict(payload), prev_hash=prev_hash, hash=digest)
 
+    @_synchronized
     def next_seq(self) -> int:
         row = self._conn.execute("SELECT MAX(seq) AS m FROM events").fetchone()
         return 1 if row is None or row["m"] is None else int(row["m"]) + 1
 
+    @_synchronized
+    @_synchronized
     def last_hash(self) -> str:
         row = self._conn.execute(
             "SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         return GENESIS_HASH if row is None else row["hash"]
 
+    @_synchronized
     def load_events(self, case_id: Optional[str] = None) -> Tuple[Event, ...]:
         if case_id is None:
             rows = self._conn.execute("SELECT * FROM events ORDER BY seq").fetchall()
@@ -194,6 +218,7 @@ class Repository:
         )
 
     # ---------------- 卷宗 ----------------
+    @_synchronized
     def save_dossier_layer(self, case_id: str, snapshot: LayerSnapshot) -> None:
         with self._conn:
             self._conn.execute(
@@ -207,6 +232,7 @@ class Repository:
                  snapshot.content_hash, snapshot.written_at),
             )
 
+    @_synchronized
     def load_dossier(self, case_id: str) -> Dossier:
         dossier = Dossier(case_id)
         rows = self._conn.execute(
@@ -223,6 +249,7 @@ class Repository:
         return dossier
 
     # ---------------- 意见 ----------------
+    @_synchronized
     def save_opinion(self, case_id: str, opinion: Any) -> None:
         payload = opinion.to_dict() if hasattr(opinion, "to_dict") else dict(opinion)
         with self._conn:
@@ -235,12 +262,14 @@ class Repository:
                  json.dumps(payload, ensure_ascii=False, sort_keys=True), utc_now()),
             )
 
+    @_synchronized
     def load_opinions(self, case_id: str) -> Tuple[Dict[str, Any], ...]:
         rows = self._conn.execute(
             "SELECT payload FROM opinions WHERE case_id = ? ORDER BY opinion_id",
             (case_id,)).fetchall()
         return tuple(json.loads(r["payload"]) for r in rows)
 
+    @_synchronized
     def close(self) -> None:
         self._conn.close()
 
@@ -258,8 +287,12 @@ class SqliteEventLog:
 
     def __init__(self, repository: Repository) -> None:
         self._repo = repository
+        # 与仓库**共用同一把锁**——事件日志与案件表是同一份数据，
+        # 两把锁会引入锁序问题，一把锁最省事也最安全。
+        self._lock = getattr(repository, "_lock", None) or threading.RLock()
 
     # ---------------- 追加 ----------------
+    @_synchronized
     def append(
         self,
         case_id: str,
@@ -279,19 +312,23 @@ class SqliteEventLog:
         return self._repo.append_event(case_id, kind, body, moment, prev_hash, digest, seq)
 
     # ---------------- 读取 ----------------
+    @_synchronized
     def events(self, case_id: Optional[str] = None) -> Tuple[Event, ...]:
         return self._repo.load_events(case_id)
 
+    @_synchronized
     def since(self, case_id: str, seq: int) -> Tuple[Event, ...]:
         return tuple(e for e in self._repo.load_events(case_id) if e.seq >= seq)
 
     def last_hash(self) -> str:
         return self._repo.last_hash()
 
+    @_synchronized
     def __len__(self) -> int:
         return len(self._repo.load_events())
 
     # ---------------- 校验 ----------------
+    @_synchronized
     def verify(self) -> ChainVerification:
         """整链重算（与切片 6 的 ``EventLog.verify`` 同口径）。"""
         prev = GENESIS_HASH
