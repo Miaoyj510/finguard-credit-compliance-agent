@@ -324,6 +324,27 @@ class TestSignToken(IdentityFixture):
         self.assertIn("sign_token_issued", kinds)
         self.assertIn("sign_token_consumed", kinds)
 
+    def test_令牌被拒也留痕(self):
+        """评审 9.3 修正：持令牌者探测绑定组合（换案子/换闸门试）
+        此前完全无声——「有没有人拿这个令牌试过别的案子」必须可回答。"""
+        principal = self._login().principal
+        token = self.provider.authorize_sign(
+            principal, case_id="FG-2026-0001", case_type=CASE_TYPE,
+            gate_id="GATE-A", action="签核")
+        from finguard.identity.models import SignTokenError
+        with self.assertRaises(SignTokenError):
+            self.provider.consume_sign_token(
+                token.token, case_id="FG-2026-9999", gate_id="GATE-A",
+                account_id="FG-U2", device_fingerprint="device-1")
+        rejected = [e for e in self.provider.auth_events()
+                    if e["event"] == "sign_token_rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("FG-2026-9999", rejected[0]["detail"])
+        # 被拒不烧令牌：绑定正确的消费仍然成功（拒绝原因可区分于过期/用尽）
+        self.provider.consume_sign_token(
+            token.token, case_id="FG-2026-0001", gate_id="GATE-A",
+            account_id="FG-U2", device_fingerprint="device-1")
+
 
 # ---------------------------------------------------------------- 闸门接线
 class TestGateIntegration(IdentityFixture):

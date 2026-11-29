@@ -447,7 +447,32 @@ class LocalIdentityProvider(IdentityProvider):
         account_id: str = "",
         device_fingerprint: str = "",
     ) -> Principal:
-        """消费令牌：**一次性**。绑定不符或已用过都拒。"""
+        """消费令牌：**一次性**。绑定不符或已用过都拒。
+
+        评审 9.3 修正：**被拒也要留痕**——持有令牌者探测绑定组合
+        （换 case_id / gate_id 试）此前完全无声，事后无法回答
+        「有没有人拿这个令牌试过别的案子」。
+        """
+        try:
+            return self._consume_sign_token_inner(
+                token, case_id=case_id, gate_id=gate_id, action=action,
+                account_id=account_id, device_fingerprint=device_fingerprint)
+        except SignTokenError as exc:
+            self._audit(account_id, "sign_token_rejected",
+                        "%s / %s / %s：%s" % (case_id, gate_id, action, exc),
+                        "", device_fingerprint)
+            raise
+
+    def _consume_sign_token_inner(
+        self,
+        token: str,
+        *,
+        case_id: str,
+        gate_id: str,
+        action: str = "签核",
+        account_id: str = "",
+        device_fingerprint: str = "",
+    ) -> Principal:
         row = self._conn.execute(
             "SELECT * FROM sign_tokens WHERE token_id=?", (token,)).fetchone()
         if row is None:

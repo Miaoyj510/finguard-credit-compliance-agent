@@ -1,6 +1,6 @@
 {
   "default_profile": "dev",
-  "_note": "模型档位配置（PRD 7.6.7 选型轴① · 7.7.1 三环境隔离）。三套环境共用这一份定义，靠 profile id 区分。默认全部 enabled=false：没有显式开关与密钥时，系统走模板理由（L-2），不发任何请求。model 与 price_per_million 留空——须按云服务方当前可用模型列表与合同单价填写，不杜撰。 模型与单价均按**实测 / 公开定价**填写：默认模型 MiniMax-M3.1-Flash（公开定价最全、最便宜、实测中文表述正确）；备模型 MiniMax-M3。MiniMax-M2.5 实测可用但**公开定价页未列**（单次成本不可估）且输出偏英文，故不作默认。单价以公开定价页为准，账户实际合同价如有差异需另行核对——price_source / price_checked_at 记录出处与读取日期。",
+  "_note": "模型档位配置（PRD 7.6.7 选型轴① · 7.7.1 三环境隔离）。三套环境共用这一份定义，靠 profile id 区分。默认全部 enabled=false：没有显式开关（FINGUARD_LLM_ENABLED=1）与密钥时不发任何请求，走模板理由。模型与单价按**实测 / 公开定价**填写：默认模型 MiniMax-M3.1-Flash（公开定价最全、最便宜、实测中文表述正确）；备模型 MiniMax-M3。MiniMax-M2.5 实测可用但公开定价页未列（单次成本不可估）且输出偏英文，不作默认。单价以公开定价页为准（标准服务价；页面另标永久五折与优先服务×1.5，差异见备注），账户实际合同价如有差异需另行核对——price_source / price_checked_at 记录出处与读取日期。",
   "profiles": [
     {
       "profile_id": "dev",
