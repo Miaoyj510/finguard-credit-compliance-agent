@@ -130,6 +130,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "持久化落库与只读 API（契约先行 · 零依赖）",
         "modules": ["tests.test_persistence_api"],
     },
+    "llm": {
+        "slice": 9.2,
+        "desc": "模型网关与云端接入（选型轴①：出域白名单 / 熔断降级 / 成本计量）",
+        "modules": ["tests.test_llm_gateway"],
+    },
     "deploy": {
         "slice": 9.1,
         "desc": "部署形态与生产就绪（灰度 / 回滚 / 压测）",
@@ -152,6 +157,7 @@ SLICE_TITLES = {
     8.1: "评测框架与 Gate 判定",
     9: "持久化落库与只读 API",
     9.1: "部署与生产就绪",
+    9.2: "模型网关与云端接入（选型轴①）",
 }
 
 GREEN = "\033[92m"

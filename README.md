@@ -42,6 +42,9 @@ docs/HANDOFF.md     每次切片的评审交接说明
 - Python **3.9+**（开发机为 3.9.12；容器内 3.11）。代码不依赖 3.10+ 语法。
 - 验证脚本**只用标准库**（unittest），不需要 `pip install` 任何东西。
 - 后续切片引入的依赖（FastAPI / httpx / pgvector 等）会在 `requirements.txt` 中逐项登记。
+- **云端模型（可选）**：复制 `.env.example` 为 `.env` 并填 `MINIMAX_API_KEY`、
+  `FINGUARD_LLM_ENABLED=1` 才会调用模型；**默认不联网**（三档配置默认全关，
+  缺密钥直接降级到模板理由）。
 
 ## 4. 跑验证（最重要的一节）
 

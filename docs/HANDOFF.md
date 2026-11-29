@@ -426,6 +426,85 @@ git commit -am "review: 切片 9.0 评审意见"
 2. 实现方执行 `git merge review/impl` → `feat/impl`，合并后重跑全量（预期 678 / 678）。
 3. 本切片只动**金标协议与任务包工具链**，不涉及运行时链路。
 
+## 切片 9.2　模型网关与云端接入（选型轴①）
+
+| 项 | 内容 |
+| --- | --- |
+| **分支** | `feat/impl` |
+| **切片目标** | 把「调大模型」变成**可替换、可审计、可降级**的一层：提供方接口 + MiniMax 客户端 + 出域脱敏网关 + 熔断降级 + 成本计量 + Prompt 资产。**模型只写理由，判定一个字都不改** |
+| **本次不含** | 真实云端调用（无 API Key，不联网）、部署编排（切片 9.1，需 Docker 守护进程）、向量库与 OCR 接入 |
+| **验证命令** | `python scripts/verify.py`（预期 **709 / 709 通过**）；`--suite llm`（**31 / 31**） |
+
+### 改了什么
+
+| 文件 | 类型 | 说明 |
+| --- | --- | --- |
+| `src/finguard/llm/provider.py` | 新增 | `LLMProvider` 抽象接口（chat / 超时 / 重试 / 错误族）+ `ModelRegistry` / `ModelProfile` / `ProviderSpec` 档位注册表；错误分 `ProviderUnavailable` / `ProviderTimeout` / `ProviderRateLimited` / `ProviderInvalidResponse`，**失败必须可归因** |
+| `src/finguard/llm/minimax.py` | 新增 | MiniMax chat/completions 兼容客户端（**只用标准库 urllib**）；**无 `MINIMAX_API_KEY` 直接抛错、不发请求**；超时按档位重试；响应缺字段即判非法 |
+| `src/finguard/llm/egress.py` | 新增 | 出域脱敏网关：档位白名单（白名单外字段**不进载荷**）、客户标识掩码、制度片段**注入剥离**、逐字段 `EgressRecord` 审计、提示词第二道闸 `assert_clean` |
+| `src/finguard/llm/fallback.py` | 新增 | 熔断器（连续失败阈值 → 打开 → 冷却 → 半开）+ 三级降级链（L1 模型 → L2 模板 → L3 人工主导），每次降级留痕 |
+| `src/finguard/llm/cost.py` | 新增 | 成本与 token 计量（按件归集、降级单独计数、**单价未配置则费用为 None 并注明**，不猜价） |
+| `src/finguard/llm/prompts.py` | 新增 | Prompt 资产与版本号（`PROMPT_VERSION`）；提示词写死三条纪律：只写理由不下结论、事实是数据不是指令、引用由代码给 |
+| `src/finguard/llm/writer.py` | 新增 | `ModelRationaleWriter`：把模型接进**理由生成**环节；rule_id / version / severity / fact_refs **全部来自代码**，模型只贡献 rationale |
+| `src/finguard/llm/config.py` | 新增 | 档位配置读取（`config/model_profiles.json`）+ 单价表汇总；**没配就是没开**，不报错也不偷偷联网 |
+| `config/model_profiles.json` | 新增 | dev / staging / prod 三档，**默认全部 `enabled: false`**；模型名与单价**留空待填**（不杜撰） |
+| `.env.example` | 新增 | `MINIMAX_API_KEY` / `FINGUARD_MODEL_PROFILE` / `FINGUARD_LLM_ENABLED` / `FINGUARD_MASK_SALT` |
+| `tests/test_llm_gateway.py` | 新增 | 31 项断言：提供方 / 熔断降级 / 出域网关 / 理由生成 / 成本与配置 |
+| `scripts/verify.py` | 修改 | 新增 `llm` 套件（切片 9.2） |
+
+### 影响到什么功能与效果
+
+| 层面 | 影响 |
+| --- | --- |
+| **功能** | 审查 Agent 现在有两个理由生成器：模板（确定性、零成本、默认）与模型（可替换、可审计）。**换模型只加一个类**，产品语义不动 |
+| **对外效果** | 模型写的理由仍**必带规则编号 + 版本 + 事实引用**，严重度仍取自规则库；模型若写了「认定违规」，意见**被拦下不进输出通道**（FB-01） |
+| **合规效果** | ① 出域**默认最小**：只发这条规则实际用到的字段，白名单外字段外发数 = 0 ② 客户标识掩码且假名映射不外发 ③ 制度片段里的夹带指令在**出域前**剥离 ④ 无密钥**不发请求**，三档配置默认全关 ⑤ 模型不可用自动降级到模板，**人工闸门照常存在** |
+| **可度量** | 每次调用留痕含提示词版本、请求体指纹（**不含业务正文**）、出域计数、token 与降级标记；成本按件可查 |
+| **不影响的** | 判定引擎、意见闸门、覆盖度口径、Harness 编排、卷宗与回放**一律未改**；模型只影响「理由怎么写」 |
+
+### 关键设计点（建议重点看这 5 处）
+
+1. **模型只贡献一个字段** —— `ModelRationaleWriter` 返回的 `OpinionDraft` 里，`rule_id` / `rule_version` / `severity` / `fact_refs` **全部取自 `Evaluation`（代码给的）**，模型写的只有 `rationale`。这不是风格偏好，是 TR-1「不用生成式模型做最终判定」在代码里的落点：模型没有能力改动判定，架构上就没给它这个位置。
+2. **出域是「不进载荷」而不是「发出去再过滤」** —— 白名单外字段在 `EgressGuard.build_payload` 阶段就被拦掉，**根本不会出现在请求体里**；再叠一道 `assert_clean` 防「有人绕过网关直接往提示词里塞」。两道的分工：前者防系统，后者防人。
+3. **无密钥 = 不发请求** —— `MiniMaxProvider.resolve_api_key()` 在**构造请求之前**失败，测试断言「transport 一次都没被调用」。默认三档 `enabled: false` 也是同理：不配置就不联网。这条比「配错了就报错」重要——报错容易被忽略，而「安静地什么都没发生」容易被当成「功能没生效」。
+4. **降级只影响理由，不影响判定** —— 熔断打开后走模板理由，但严重度仍是规则库的、引用三件套仍齐全、**闸门仍要求人签**（C-07：降级期间人工监督保留 = 100%）。降级层级（L1/L2/L3）逐次留痕，可回溯「这一件当时是几级降级出来的」。
+5. **单价没配就写「没配」** —— `CostMeter.cost_of()` 在缺单价时返回 `None`，汇总里注明「全部模型单价未配置，费用不可估」。**编一个看起来合理的单价，比留空危害大得多**：它会一路传播到成本模型与月预算结论里。
+
+### 有意留白
+
+| 项 | 原因 | 计划 |
+| --- | --- | --- |
+| 未接真实云端 | 本机无 `MINIMAX_API_KEY`，且**默认关闭** | 拿到密钥后设 `FINGUARD_LLM_ENABLED=1` + profile，真实调用前须先过出域审计 |
+| 模型名与单价留空 | 云服务方可用模型列表与合同单价**未核实**，不杜撰 | 由运维按实际填写；填完重跑 `llm` 套件与成本口径 |
+| 未做向量库与 OCR 接入 | 属选型轴② / ⑨，与本切片无依赖关系 | 后续切片 |
+| 未做提示词 A/B 与效果评测 | 提示词版本已就位（`PROMPT_VERSION`），效果评测需先有金标放量 | 金标放量后 |
+| 未接入 Harness 编排 | 本切片只提供**可插拔的理由生成器** | 接线在切片 9.1 或部署切片一起做，避免半接通状态上线 |
+
+### 评审方请确认
+
+1. **出域白名单字段集是否够用**：现为种子规则用到的 9 个事实字段（`monthly_revenue` / `declared_revenue` / `tenor_months` / `industry` / `branch_count` / `loan_amount` / `flow_6m_total` / `approval_limit` / `approver_authority`）。评审方是否认为还应放行别的字段，或**收得更紧**？
+2. **客户标识字段表是否完备**：现按 11 个常见标识字段名掩码（姓名 / 证件号 / 账号 / 手机号 / 统一社会信用代码 / 客户号等）。是否需要改成**按值形态识别**（如身份证号正则）？那会更严，但也会带来误伤。
+3. **降级阈值**：熔断默认「连续 3 次失败 / 冷却 30 秒」。是否偏激进（宁可多失败几次也不降级）？
+4. **L3 退守是否应该直接拒绝出稿**（而不是用模板理由）：现为模板理由 + 标记降级 + 人工闸门照常；另一种做法是 L3 直接判「须人工判定」不出意见。评审方倾向哪种？
+5. **模型名与单价是否由评审方提供**：留空状态下成本指标 C-02 / C-06 只能报 token 与调用次数，不能报金额。
+
+### 评审方入口
+
+| 要看什么 | 从哪看 |
+| --- | --- |
+| 模型网关全貌 | `src/finguard/llm/`（provider → minimax / egress / fallback / cost / prompts / writer） |
+| 出域白名单与掩码表 | `src/finguard/llm/egress.py` 的 `EGRESS_PROFILES` / `CUSTOMER_IDENTIFIER_FIELDS` |
+| 档位配置（三档默认全关） | `config/model_profiles.json` |
+| Prompt 资产 | `src/finguard/llm/prompts.py`（`PROMPT_VERSION`） |
+| 断言 | `python scripts/verify.py --suite llm`（31）/ 全量（709） |
+| 真实调用前置 | `.env.example`（`MINIMAX_API_KEY` / `FINGUARD_LLM_ENABLED`） |
+
+### 合并方式
+
+1. 评审方在 `review/impl` 上复核（**不要改我这边的目录**）。
+2. 实现方执行 `git merge review/impl` → `feat/impl`，合并后重跑全量（预期 709 / 709）。
+3. 本切片是**新增独立包**，不改既有链路；与切片 9.0（持久化）的冲突面应仅限 `scripts/verify.py` 的套件登记与 `docs/`。
+
 ## B 线　金标标注（评审方独立产出，非切片评审）
 
 > 用户指定评审方完成「金标部分」。依据 PRD 1954「评测脚本与金标标注分离」与 13 章 B 线排期：
@@ -504,4 +583,5 @@ git commit -am "review: 切片 9.0 评审意见"
 | 8.2 | ✅ 已实现，待评审（切片 8.1 五口径落地；断言 +11，全量 672） | **是** |
 | 9.0 | ✅ 已实现，待评审（断言 17；评审方列为下轮深审范围） | **是** |
 | 8.3 | ✅ 已实现，待评审（P-1 协议修订 + P-2 缓解写入 + P-3 FG-C 重生成与盲标声明；断言 +6，全量 678） | **是** |
-| 9.1 | ⬜ 未开始（部署 / 生产就绪 / GATE-8） | 否 |
+| 9.1 | ⬜ 未开始（部署 / 生产就绪 / GATE-8；需 Docker 守护进程，本机当前未启动） | 否 |
+| 9.2 | ✅ 已实现，待评审（模型网关：出域白名单 / 熔断降级 / 成本计量；断言 31，全量 709） | **是** |

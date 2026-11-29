@@ -1,0 +1,55 @@
+{
+  "default_profile": "dev",
+  "_note": "模型档位配置（PRD 7.6.7 选型轴① · 7.7.1 三环境隔离）。三套环境共用这一份定义，靠 profile id 区分。默认全部 enabled=false：没有显式开关与密钥时，系统走模板理由（L-2），不发任何请求。model 与 price_per_million 留空——须按云服务方当前可用模型列表与合同单价填写，不杜撰。",
+  "profiles": [
+    {
+      "profile_id": "dev",
+      "enabled": false,
+      "note": "本地开发：显式设置 FINGUARD_LLM_ENABLED=1 且配置 MINIMAX_API_KEY 后方可调用；数据 100% 合成。",
+      "primary": {
+        "provider": "minimax",
+        "model": "",
+        "timeout": 30.0,
+        "max_retries": 1,
+        "egress_profile": "minimal",
+        "price_per_million": null
+      },
+      "fallback": null
+    },
+    {
+      "profile_id": "staging",
+      "enabled": false,
+      "note": "预发：独立测试密钥与独立配额；压测、灰度、回滚演练先在这里做。",
+      "primary": {
+        "provider": "minimax",
+        "model": "",
+        "timeout": 30.0,
+        "max_retries": 1,
+        "egress_profile": "minimal",
+        "price_per_million": null
+      },
+      "fallback": null
+    },
+    {
+      "profile_id": "prod",
+      "enabled": false,
+      "note": "生产：TB-11 云服务方数据条款闭环 + 机构变更审批后，由运维显式开启；密钥不落盘（PRD 7.7.1 / 11.2）。",
+      "primary": {
+        "provider": "minimax",
+        "model": "",
+        "timeout": 30.0,
+        "max_retries": 2,
+        "egress_profile": "minimal",
+        "price_per_million": null
+      },
+      "fallback": {
+        "provider": "minimax",
+        "model": "",
+        "timeout": 30.0,
+        "max_retries": 1,
+        "egress_profile": "minimal",
+        "price_per_million": null
+      }
+    }
+  ]
+}
