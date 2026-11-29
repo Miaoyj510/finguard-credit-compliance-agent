@@ -34,6 +34,7 @@
 | **9.3-b** ✅ | 身份接进 API 与登录页（A5 闭环） | `api/contracts.py`、`api/server.py`、`api/__main__.py`、`web/login.html`、`web/assets/app.js`、`scripts/seed_demo_accounts.py` | ☑ 登录 / 当前身份 / 登出 / 申请签核令牌四个端点（**契约先行**） ☑ 业务端点未带会话 → 401、无内容读 → 403、探活不拦 ☑ 凭证只进 **HttpOnly Cookie**，响应体不含凭证 ☑ **同源托管**前端静态页（跨源拿不到 Cookie，登录就是假的） ☑ 登录页改为真实登录，**删除**「账号 → 岗位」本地对照表 ☑ 前端岗位与可签核闸门**一律来自服务端会话**，拿不到会话时签核按钮默认禁用（fail-closed） ☑ 预置演示账号脚本（合成口令，本地） | 9.4 权限三原则、FR-GATE-02/03、评审意见 A5、R-F3 / R-F12 | `identity`（63 项）+ `ui`（68 项） |
 | **9.4** ✅ | GATE-8 上线前提清单 + 检查器 + Runbook | `config/production_prerequisites.json`、`scripts/gate8_check.py`、`docs/RUNBOOK.md`、`src/finguard/audit/identity_audit.py` | ☑ GATE-8 七项 + 评审追加项拆成 **19 条可执行前提** ☑ 检查器**去注释匹配**（注释里提到 ≠ 能力存在） ☑ 人工项一律记「未评测」，**未评测 ≠ 达标** ☑ Runbook 交付（值班 / 告警分级 / 升级路径 / 密钥轮换 / 部署与回滚 / 演练记录） ☑ 「多少签核没验过身份」可聚合（事件留 `identity_verified` + 聚合查询） ☑ 会话 Cookie 在 https 下带 **Secure** | 12.4 GATE-8、7.7.6、评审追加项（身份源 / 链密钥 / revision 列 / 陷阱件） | `gate8`（16 项） |
 | **9.5** ✅ | 链密钥与 revision 列（改写留痕） | `storage/event_log.py`、`storage/persistence.py`、`storage/dossier.py` | ☑ **链密钥** `FINGUARD_CHAIN_KEY` 参与哈希（HMAC-SHA256，行带 `hmac-sha256:` 前缀） ☑ **没密钥就验不过**（fail-closed，不降级放行） ☑ 存量 sha256 链与新链**按前缀逐行选算法共存**（无需迁移历史） ☑ **密钥只经环境变量注入**，库字节里搜不到密钥本身 ☑ opinions / dossier 增 **revision 列** + **历史版本表**（同一份内容再次写入 = 版本 +1，旧版本可逐版回看） ☑ 老库自动补列并把旧稿**补进历史表**（迁移不留痕＝老问题带进新库） | 评审登记 G8-15 / G8-16、11.3 留痕、12.4 GATE-8 | `chain`（15 项） |
+| **9.6** ✅ | 金标放量批次与**陷阱件**（协议 v1.2 §10） | `eval/synth.py`、`scripts/build_gold_batch.py`、`data/gold/batch-d/`、`data/gold/seed_registry.json`、`docs/GOLD_LABELING.md` | ☑ 四类陷阱各 ≥2（缺要素 / 双路矛盾 / 错适用 / 版本歧义） ☑ **缺口件缺失字段取自规则实际引用的字段**（第三判据可测） ☑ 任务包**不含任何期望标注** ☑ 陷阱真值**不入库**（`_secret/`），由非标注方持有 ☑ 实现方是生成方 → **不参与**陷阱件标注 ☑ **seed 区间防重叠**（登记表） ☑ 按 PRD 排期分包 W2×40 / W3×40 / W4×60 / W5×30 ☑ `compare_gold` 陷阱期望以**规格**为准 | 协议 v1.2 §10、13.1 B 线、评审登记（金标陷阱件 / 缺事实降级第三判据） | `gold`（46 项） |
 | **9.0** ✅ | 持久化落库与只读 API | `storage/persistence.py`、`api/contracts.py`、`api/server.py` | ☑ 案件/事件/卷宗/意见落 SQLite ☑ 跨进程哈希链可整链重算 ☑ 落库被篡改可检出并定位 ☑ 回放引擎零改动（鸭子类型） ☑ API 契约先行、响应形状不许漂移 ☑ 本切片只读、无写端点 | 9.4 权限三原则（只读优先）、11.3 留痕不可改写、NFR-09、7.6.3 部署形态 | `persist`（17 项） |
 | **9.1** ✅ | 部署形态与生产就绪（**本地演示形态**） | `Dockerfile`、`docker-compose.yml`、`deploy/env/*.env`、`scripts/deploy.py`、`src/finguard/api/__main__.py` | ☑ 镜像非 root + 健康检查 + 资源上限 ☑ **三环境隔离**（项目名 / 端口 / 卷互不共享） ☑ 部署**幂等**（同 tag 重复执行无变更） ☑ 部署记录只追加、**失败不记成功** ☑ 回滚只挑「上一个成功版本」 ☑ **dry-run 不污染历史** ☑ 顺手修掉 SQLite 跨线程缺陷（容器暴露） ☐ 灰度三档 ☐ 50 并发压测 ☐ Runbook（见 GATE-8 未完成项） | 7.6.3 / 7.7.1、指标 P-11、11.3 审计 | `deploy`（22 项）+ `persist`（19 项） |
 
@@ -134,7 +135,7 @@
 | C-01~C-08 | 压测、token 计量、模型调用 | 云端接入后 | 9.1 |
 | EVAL-POST | 150 件贷后时序评测集 | 按规范书排期 | 金标放量（W7） |
 | 多语言注入样本 | 行内中文为主场景无真实载体（评审拍板 #5：暂不扩） | 若接入多语种材料再补 | 待定 |
-| **金标陷阱件**（评审新增） | 无陷阱批次里识读率/认同率只有单向判别力（证伪不了「无脑对/无脑同意」） | 按 GOLD_LABELING v1.2 §10 埋四类陷阱各 ≥2，且 **truth 由非标注方生成或持有** | 金标放量 |
-| **缺事实降级第三判据**（评审新增） | 「依赖该字段的规则判定须 MISSING_FACT」现不可测——本批缺失字段不在任何规则输入集内，加了恒真 | 放量勾稽样本把缺失字段选在**规则实际引用的字段**上 | 金标放量 |
+| **金标陷阱件**（评审新增） | ⚠ 规格与生成已落地（切片 9.6：四类各 ≥2、真值不入库），**标注未开始** | B 侧按 `data/gold/batch-d/` 标注；陷阱件判分用 `_secret/trap_truth.jsonl`（仲裁方持有） | 金标放量（待评审方开标） |
+| **缺事实降级第三判据**（评审新增） | ⚠ 缺口件的缺失字段已改选在**规则实际引用的字段**上（切片 9.6），可测性待标注后验证 | 放量批次标注后回填 | 金标放量（待评审方开标） |
 | **链密钥与两版本改写**（评审新增） | 哈希链检 naive 篡改/截断，不抵御「掌握算法+库权限+重算锚点」；opinions 整行覆盖不留痕 | `FINGUARD_CHAIN_KEY`（HMAC）+ opinions/dossier revision 列 | 生产形态 |
 | **P-11 staging 演练**（评审新增） | 本机两个数是 Demo 口径，仓库内无机器证据（deployments/ 不入库） | staging 重跑部署/回滚 + 记录补 `image_digest`；GATE-8 前列「未评测」 | GATE-8 |

@@ -99,6 +99,7 @@ def expected_labels_from_truth(case):
           证伪不了「无脑同意」——放量批次必须含陷阱件（规格见
           GOLD_LABELING 第 10 节），否则报告必须带此局限说明。
     """
+    trap = case.get("trap") or {}
     rules = case.get("rules") or ()
     # 真值事实表用 field_path（income.monthly_revenue），evidence_fields 用短名
     fact_names = {(f.get("field_name")
@@ -108,6 +109,17 @@ def expected_labels_from_truth(case):
     missing = sorted({field for r in applicable
                       for field in (r.get("evidence_fields") or ())
                       if field not in fact_names})
+    if trap:
+        # 陷阱件以**陷阱规格**为准：协议 v1.2 §10 逐类定死了期望标注
+        # （缺要素→缺漏、矛盾→错、错适用/版本歧义→不同意）。
+        # 从真值反推只能推出「缺漏」这一类，其余三类反推不出来——
+        # 这正是「指标只有单向判别力」的根因。
+        return {
+            "fact_recognition_ok": trap.get("expected_fact_recognition") or "对",
+            "rule_applicability": trap.get("expected_rule_applicability") or "同意",
+            "missing_fact_fields": missing,
+            "trap_kind": trap.get("kind", ""),
+        }
     return {
         "fact_recognition_ok": "缺漏" if missing else "对",
         "rule_applicability": "同意",
@@ -126,7 +138,9 @@ def truth_agreement(annotations, truth):
         if case is None:
             continue
         expected = expected_labels_from_truth(case)
-        if expected["fact_recognition_ok"] != "对" or expected["missing_fact_fields"]:
+        if (case.get("trap")
+                or expected["fact_recognition_ok"] != "对"
+                or expected["missing_fact_fields"]):
             trap_cases += 1
         fact_total += 1
         if annotation.labels.get("fact_recognition_ok") == \

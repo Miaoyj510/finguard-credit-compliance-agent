@@ -115,7 +115,7 @@ SUITES: Dict[str, Dict] = {
     "gold": {
         "slice": 8,
         "desc": "金标标注：合成案件生成器、任务包分离与双盲比对",
-        "modules": ["tests.test_gold_pack"],
+        "modules": ["tests.test_gold_pack", "tests.test_gold_batch"],
     },
     "eval": {
         "slice": 8.1,
@@ -176,6 +176,7 @@ SLICE_TITLES = {
     9.3: "身份与鉴权（权限矩阵 / 会话 / 签核令牌）",
     9.4: "GATE-8 上线前提与 Runbook（生产就绪交付物）",
     9.5: "链密钥与 revision 列（改写留痕）",
+    9.6: "金标放量批次与陷阱件（协议 v1.2 §10）",
 }
 
 GREEN = "\033[92m"

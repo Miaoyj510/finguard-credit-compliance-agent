@@ -26,37 +26,8 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from finguard.eval.synth import generate_cases          # noqa: E402
+from finguard.eval.synth import generate_cases, rules_view  # noqa: E402
 from finguard.rules.seeds import RULES as CREDIT_RULES  # noqa: E402
-
-
-def rules_view(rules):
-    """按 rule_id 分组的规则清单。
-
-    裁判要判断「规则适用性」，必须知道有哪些规则、适用范围、生效区间与严重度。
-    **规则本身对所有审查岗可读**，给出它不泄漏任何判定结果——
-    真正不能给裁判的是「本案该规则判成了什么」，那在 truth.jsonl 里。
-    """
-    grouped = {}
-    for rule in rules:
-        entry = grouped.setdefault(rule.rule_id, {
-            "rule_id": rule.rule_id,
-            "versions": [],
-            "product_scope": list(rule.product_scope),
-            "org_scope": list(rule.org_scope),
-            "required_facts": list(rule.required_facts),
-            "dsl": rule.dsl,
-        })
-        entry["versions"].append({
-            "version": rule.version,
-            "effective_from": rule.effective_from.isoformat(),
-            "effective_to": rule.effective_to.isoformat() if rule.effective_to else None,
-            "severity": rule.severity.value,
-            "source_ref": rule.source_ref,
-        })
-    for entry in grouped.values():
-        entry["versions"].sort(key=lambda v: (v["effective_from"], v["version"]))
-    return [grouped[k] for k in sorted(grouped)]
 
 
 def rules_fingerprint(rules) -> str:

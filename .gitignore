@@ -11,6 +11,9 @@ __pycache__/
 !.env.example
 
 # 本地数据与产出
+# 陷阱件真值（切片 9.6）：**不入库**——由非标注方（仲裁人 / 评审方）持有，
+# 实现方是生成方，不参与陷阱件标注（B1-005 同一条教训）。
+data/gold/*/_secret/
 data/*.db
 data/*.db-wal
 data/*.db-shm
