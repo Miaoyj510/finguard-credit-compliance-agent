@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -44,6 +46,29 @@ def _canonical(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+#: 链密钥的环境变量名（PRD 11.2：密钥不落盘、不入库、不进日志）
+CHAIN_KEY_ENV = "FINGUARD_CHAIN_KEY"
+
+#: HMAC 模式下的哈希前缀。**存量行是纯 hex**（旧的 sha256 模式），
+#: 靠这个前缀即可逐条判断该行用的是哪种算法——于是**新旧链可以共存**，
+#: 校验时按行选算法，不需要迁移历史数据。
+HMAC_PREFIX = "hmac-sha256:"
+
+
+def chain_key_from_env(name: str = CHAIN_KEY_ENV) -> str:
+    """从环境变量取链密钥。
+
+    **密钥本身永远不落到别处**：不进数据库、不进事件载荷、不进日志、不进异常文案。
+    拿不到就是拿不到——此时链退回 sha256 模式（且会在校验时说明）。
+    """
+    return (os.environ.get(name, "") or "").strip()
+
+
+def hash_algorithm(digest: str) -> str:
+    """该哈希值用的是哪种算法（"hmac-sha256" / "sha256"）。"""
+    return "hmac-sha256" if digest.startswith(HMAC_PREFIX) else "sha256"
+
+
 def compute_hash(
     seq: int,
     case_id: str,
@@ -51,8 +76,18 @@ def compute_hash(
     at: str,
     payload: Mapping[str, Any],
     prev_hash: str,
+    key: str = "",
 ) -> str:
-    """计算条目哈希。参与计算的内容与 prev_hash 一起进摘要。"""
+    """计算条目哈希。参与计算的内容与 prev_hash 一起进摘要。
+
+    **给了 ``key`` 走 HMAC-SHA256**（带 ``hmac-sha256:`` 前缀），
+    否则是原来的 sha256。
+
+    为什么需要 HMAC（评审第二轮深审登记）：纯 sha256 只防**朴素篡改**——
+    拿到库权限、掌握算法的人可以把整条链**重算一遍**，锚点也一起改掉，
+    链校验照样说 ok。HMAC 把「能不能重算」绑到**只有服务端持有的密钥**上：
+    拿到整库也没用（G8-15）。
+    """
     body = _canonical(
         {
             "seq": seq,
@@ -62,7 +97,11 @@ def compute_hash(
             "payload": payload,
         }
     )
-    return hashlib.sha256(("%s|%s" % (prev_hash, body)).encode("utf-8")).hexdigest()
+    message = ("%s|%s" % (prev_hash, body)).encode("utf-8")
+    if key:
+        digest = hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+        return HMAC_PREFIX + digest
+    return hashlib.sha256(message).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -88,10 +127,16 @@ class Event:
             "hash": self.hash,
         }
 
-    def verify_self(self) -> bool:
-        """重算本条哈希，确认内容未被改动。"""
+    def verify_self(self, key: str = "") -> bool:
+        """重算本条哈希，确认内容未被改动。
+
+        **按本条自己用的算法重算**：HMAC 模式的行没有密钥就**验不过**
+        （fail-closed：拿不出密钥就不算验过，而不是悄悄按 sha256 放行）。
+        """
+        use_key = key if self.hash.startswith(HMAC_PREFIX) else ""
         return compute_hash(
-            self.seq, self.case_id, self.kind, self.at, self.payload, self.prev_hash
+            self.seq, self.case_id, self.kind, self.at, self.payload, self.prev_hash,
+            key=use_key,
         ) == self.hash
 
 
@@ -117,10 +162,13 @@ class EventLog:
     对外接口只有三类：追加、读取、校验。**没有 update / delete / truncate**。
     """
 
-    def __init__(self, *, clock: Optional[Callable[[], str]] = None) -> None:
+    def __init__(self, *, clock: Optional[Callable[[], str]] = None,
+                 chain_key: str = "") -> None:
         self._events: List[Event] = []
         self._by_case: Dict[str, List[Event]] = {}
         self._clock = clock or (lambda: datetime.now().isoformat(timespec="seconds"))
+        #: 链密钥（空 = sha256 模式）。**只留在内存里**。
+        self._chain_key = chain_key
 
     # ---------------- 追加 ----------------
     def append(
@@ -129,6 +177,7 @@ class EventLog:
         kind: str,
         payload: Optional[Mapping[str, Any]] = None,
         at: Optional[str] = None,
+        key: str = "",
     ) -> Event:
         """追加一条事件。seq 自动连续，不接受外部指定。
 
@@ -148,7 +197,8 @@ class EventLog:
         prev_hash = self._events[-1].hash if self._events else GENESIS_HASH
         moment = at or self._clock()
         try:
-            digest = compute_hash(seq, case_id, kind, moment, body, prev_hash)
+            digest = compute_hash(seq, case_id, kind, moment, body, prev_hash,
+                                  key=key or self._chain_key)
         except (TypeError, ValueError) as exc:
             raise EventLogError("事件 payload 不可 JSON 序列化：%s" % exc)
         event = Event(
@@ -205,11 +255,16 @@ class EventLog:
         return len(self._events)
 
     # ---------------- 校验 ----------------
-    def verify(self) -> ChainVerification:
+    def verify(self, key: Optional[str] = None) -> ChainVerification:
         """校验整条哈希链。
 
-        检出三类问题：seq 不连续、prev_hash 接不上、条目内容被改过。
+        检出四类问题：seq 不连续、prev_hash 接不上、条目内容被改过、
+        **链用了链密钥但校验时没给密钥**（拿不出密钥就判不过，不放行）。
+
+        ``key=None``（默认）用本日志自带的密钥；``key=""`` 表示
+        **明确不给密钥**——用于验证「没密钥就验不过」。
         """
+        use_key = self._chain_key if key is None else key
         prev = GENESIS_HASH
         for index, event in enumerate(self._events):
             if event.seq != index + 1:
@@ -220,7 +275,11 @@ class EventLog:
                 return ChainVerification(
                     False, event.seq, "prev_hash 接不上：链在此处断裂"
                 )
-            if not event.verify_self():
+            if event.hash.startswith(HMAC_PREFIX) and not use_key:
+                return ChainVerification(
+                    False, event.seq,
+                    "该链使用链密钥（hmac-sha256）写入，但校验时未提供密钥——验不过")
+            if not event.verify_self(use_key):
                 return ChainVerification(
                     False, event.seq, "条目内容与哈希不符（内容被改动过）"
                 )

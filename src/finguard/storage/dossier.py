@@ -81,6 +81,9 @@ class LayerSnapshot:
     payload: Mapping[str, Any]
     content_hash: str
     written_at: str
+    #: 版本号（切片 9.5 / G8-16）：同一层再次写入 = 版本 +1，
+    #: **旧版本进历史表**（此前是整行覆盖，旧内容不留痕）。
+    revision: int = 1
 
     def verify_self(self) -> bool:
         """重算内容哈希，确认这一层没被改过。"""
@@ -92,6 +95,7 @@ class LayerSnapshot:
             "payload": dict(self.payload),
             "content_hash": self.content_hash,
             "written_at": self.written_at,
+            "revision": self.revision,
         }
 
 

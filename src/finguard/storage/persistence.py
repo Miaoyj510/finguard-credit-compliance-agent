@@ -38,6 +38,8 @@ from ..storage.event_log import (
     Event,
     EventLogError,
     GENESIS_HASH,
+    HMAC_PREFIX,
+    chain_key_from_env,
     compute_hash,
 )
 
@@ -102,7 +104,21 @@ CREATE TABLE IF NOT EXISTS dossier_layers (
     payload      TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     written_at   TEXT NOT NULL,
+    revision     INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (case_id, layer)
+);
+
+-- 层快照的**历史版本**（切片 9.5 / 评审登记 G8-16）：此前同一层的再次写入
+-- 是整行覆盖，旧内容**不留痕**——「这一层被改过」查不出来。
+-- 现在每一版都留在这里，主行只放最新版。
+CREATE TABLE IF NOT EXISTS dossier_layer_revisions (
+    case_id      TEXT NOT NULL REFERENCES cases(case_id),
+    layer        TEXT NOT NULL,
+    revision     INTEGER NOT NULL,
+    payload      TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    written_at   TEXT NOT NULL,
+    PRIMARY KEY (case_id, layer, revision)
 );
 
 CREATE TABLE IF NOT EXISTS opinions (
@@ -110,7 +126,18 @@ CREATE TABLE IF NOT EXISTS opinions (
     opinion_id  TEXT NOT NULL,
     payload     TEXT NOT NULL,
     written_at  TEXT NOT NULL,
+    revision    INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (case_id, opinion_id)
+);
+
+-- 意见的**历史版本**（同上：人工改写整行覆盖不留痕是评审点名的缺陷）
+CREATE TABLE IF NOT EXISTS opinion_revisions (
+    case_id     TEXT NOT NULL REFERENCES cases(case_id),
+    opinion_id  TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    payload     TEXT NOT NULL,
+    written_at  TEXT NOT NULL,
+    PRIMARY KEY (case_id, opinion_id, revision)
 );
 """
 
@@ -171,6 +198,7 @@ class Repository:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
         except Exception:
             self._unregister()
@@ -293,18 +321,48 @@ class Repository:
 
     # ---------------- 卷宗 ----------------
     @_synchronized
-    def save_dossier_layer(self, case_id: str, snapshot: LayerSnapshot) -> None:
+    def save_dossier_layer(self, case_id: str, snapshot: LayerSnapshot) -> int:
+        """保存一层卷宗，**返回版本号**（同层再次写入 = 版本 +1，旧版进历史表）。"""
+        layer = snapshot.layer.value
+        row = self._conn.execute(
+            "SELECT revision FROM dossier_layers WHERE case_id=? AND layer=?",
+            (case_id, layer)).fetchone()
+        revision = (int(row["revision"]) + 1) if row is not None else 1
+        body = json.dumps(dict(snapshot.payload), ensure_ascii=False, sort_keys=True)
         with self._conn:
             self._conn.execute(
-                "INSERT INTO dossier_layers (case_id, layer, payload, content_hash, written_at)"
-                " VALUES (?,?,?,?,?)"
+                "INSERT INTO dossier_layers"
+                " (case_id, layer, payload, content_hash, written_at, revision)"
+                " VALUES (?,?,?,?,?,?)"
                 " ON CONFLICT(case_id, layer) DO UPDATE SET"
                 " payload=excluded.payload, content_hash=excluded.content_hash,"
-                " written_at=excluded.written_at",
-                (case_id, snapshot.layer.value,
-                 json.dumps(dict(snapshot.payload), ensure_ascii=False, sort_keys=True),
-                 snapshot.content_hash, snapshot.written_at),
+                " written_at=excluded.written_at, revision=excluded.revision",
+                (case_id, layer, body, snapshot.content_hash, snapshot.written_at,
+                 revision),
             )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO dossier_layer_revisions"
+                " (case_id, layer, revision, payload, content_hash, written_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (case_id, layer, revision, body, snapshot.content_hash,
+                 snapshot.written_at),
+            )
+        return revision
+
+    @_synchronized
+    def load_dossier_layer_revisions(self, case_id: str, layer: Any) -> Tuple[Dict[str, Any], ...]:
+        """某层卷宗的**全部历史版本**（按版本号升序）。"""
+        layer_value = layer.value if hasattr(layer, "value") else str(layer)
+        rows = self._conn.execute(
+            "SELECT revision, payload, content_hash, written_at FROM dossier_layer_revisions"
+            " WHERE case_id=? AND layer=? ORDER BY revision",
+            (case_id, layer_value)).fetchall()
+        return tuple({
+            "revision": int(r["revision"]),
+            "content_hash": r["content_hash"],
+            "written_at": r["written_at"],
+            "payload": json.loads(r["payload"]),
+        } for r in rows)
 
     @_synchronized
     def load_dossier(self, case_id: str) -> Dossier:
@@ -319,29 +377,96 @@ class Repository:
                 payload=json.loads(row["payload"]),
                 content_hash=row["content_hash"],
                 written_at=row["written_at"],
+                revision=int(row["revision"]) if "revision" in row.keys() else 1,
             )
         return dossier
 
-    # ---------------- 意见 ----------------
-    @_synchronized
-    def save_opinion(self, case_id: str, opinion: Any) -> None:
-        payload = opinion.to_dict() if hasattr(opinion, "to_dict") else dict(opinion)
+    # ---------------- 迁移 ----------------
+    def _migrate(self) -> None:
+        """给**老库**补列（切片 9.5 新增 revision 列）。
+
+        ``CREATE TABLE IF NOT EXISTS`` 不会给已存在的表加列——
+        不做迁移的话，老库上保存意见会直接报「no such column: revision」。
+        迁移只加列，不改数据、不删表。
+        """
+        for table in ("opinions", "dossier_layers"):
+            columns = {row["name"] for row in
+                       self._conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+            if "revision" not in columns:
+                with self._conn:
+                    self._conn.execute(
+                        "ALTER TABLE %s ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"
+                        % table)
+        # 老行的内容**补进历史表**——否则迁移后「旧稿」这一版就永远没了，
+        # 等于把「整行覆盖不留痕」的老问题带进新库。
         with self._conn:
             self._conn.execute(
-                "INSERT INTO opinions (case_id, opinion_id, payload, written_at)"
-                " VALUES (?,?,?,?)"
+                "INSERT OR IGNORE INTO opinion_revisions"
+                " (case_id, opinion_id, revision, payload, written_at)"
+                " SELECT case_id, opinion_id, revision, payload, written_at FROM opinions")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO dossier_layer_revisions"
+                " (case_id, layer, revision, payload, content_hash, written_at)"
+                " SELECT case_id, layer, revision, payload, content_hash, written_at"
+                " FROM dossier_layers")
+
+    # ---------------- 意见 ----------------
+    @_synchronized
+    def save_opinion(self, case_id: str, opinion: Any) -> int:
+        """保存一条意见，**返回版本号**。
+
+        同一 ``opinion_id`` 再次保存 = 人工改写：版本号 +1，**旧版本进历史表**
+        （G8-16：此前是整行覆盖，旧内容不留痕）。
+        """
+        payload = opinion.to_dict() if hasattr(opinion, "to_dict") else dict(opinion)
+        opinion_id = payload.get("opinion_id", "")
+        row = self._conn.execute(
+            "SELECT revision FROM opinions WHERE case_id=? AND opinion_id=?",
+            (case_id, opinion_id)).fetchone()
+        revision = (int(row["revision"]) + 1) if row is not None else 1
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        moment = utc_now()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO opinions (case_id, opinion_id, payload, written_at, revision)"
+                " VALUES (?,?,?,?,?)"
                 " ON CONFLICT(case_id, opinion_id) DO UPDATE SET"
-                " payload=excluded.payload, written_at=excluded.written_at",
-                (case_id, payload.get("opinion_id", ""),
-                 json.dumps(payload, ensure_ascii=False, sort_keys=True), utc_now()),
+                " payload=excluded.payload, written_at=excluded.written_at,"
+                " revision=excluded.revision",
+                (case_id, opinion_id, body, moment, revision),
             )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO opinion_revisions"
+                " (case_id, opinion_id, revision, payload, written_at)"
+                " VALUES (?,?,?,?,?)",
+                (case_id, opinion_id, revision, body, moment),
+            )
+        return revision
+
+    @_synchronized
+    def load_opinion_revisions(self, case_id: str, opinion_id: str) -> Tuple[Dict[str, Any], ...]:
+        """某条意见的**全部历史版本**（按版本号升序）。"""
+        rows = self._conn.execute(
+            "SELECT revision, payload, written_at FROM opinion_revisions"
+            " WHERE case_id=? AND opinion_id=? ORDER BY revision",
+            (case_id, opinion_id)).fetchall()
+        return tuple({
+            "revision": int(r["revision"]),
+            "written_at": r["written_at"],
+            "payload": json.loads(r["payload"]),
+        } for r in rows)
 
     @_synchronized
     def load_opinions(self, case_id: str) -> Tuple[Dict[str, Any], ...]:
         rows = self._conn.execute(
-            "SELECT payload FROM opinions WHERE case_id = ? ORDER BY opinion_id",
+            "SELECT payload, revision FROM opinions WHERE case_id = ? ORDER BY opinion_id",
             (case_id,)).fetchall()
-        return tuple(json.loads(r["payload"]) for r in rows)
+        out = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            payload["revision"] = int(row["revision"])
+            out.append(payload)
+        return tuple(out)
 
     @_synchronized
     def close(self) -> None:
@@ -380,8 +505,10 @@ class SqliteEventLog:
     触发器、链头锚点、整链重算；哈希链也照样能在库里整链重算。
     """
 
-    def __init__(self, repository: Repository) -> None:
+    def __init__(self, repository: Repository, *, chain_key: str = "") -> None:
         self._repo = repository
+        # 链密钥：显式传入优先，否则取环境变量。**只在内存里**，不落盘不入库。
+        self._chain_key = chain_key or chain_key_from_env()
         # 与仓库**共用同一把锁**——事件日志与案件表是同一份数据，
         # 两把锁会引入锁序问题，一把锁最省事也最安全。
         # 取不到锁就报错（评审 9.0 修正）：`getattr(...) or RLock()` 的
@@ -410,7 +537,8 @@ class SqliteEventLog:
         moment = at or utc_now()
         seq = self._repo.next_seq()
         prev_hash = self._repo.last_hash()
-        digest = compute_hash(seq, case_id, kind, moment, body, prev_hash)
+        digest = compute_hash(seq, case_id, kind, moment, body, prev_hash,
+                              key=self._chain_key)
         return self._repo.append_event(case_id, kind, body, moment, prev_hash, digest, seq)
 
     # ---------------- 读取 ----------------
@@ -432,12 +560,17 @@ class SqliteEventLog:
 
     # ---------------- 校验 ----------------
     @_synchronized
-    def verify(self) -> ChainVerification:
+    def verify(self, key: Optional[str] = None) -> ChainVerification:
         """整链重算 + 链头锚点比对（评审 9.0 修正）。
 
         锚点缺失或不等于链尾 ⇒ **尾部被截掉**——只重算现存行的话，
         删掉最新几条事件是检测不到的（剩余部分自洽）。
+
+        **链密钥模式**（切片 9.5 / G8-15）：链用 hmac-sha256 写入时，
+        校验**必须**提供同一把密钥；没提供就判不过（fail-closed）——
+        否则「有密钥的链」会被降级成「没密钥也绿」。
         """
+        use_key = self._chain_key if key is None else key
         prev = GENESIS_HASH
         events = self._repo.load_events()
         for index, event in enumerate(events):
@@ -447,7 +580,11 @@ class SqliteEventLog:
                     "seq 不连续：期望 %d，实际 %d" % (index + 1, event.seq))
             if event.prev_hash != prev:
                 return ChainVerification(False, event.seq, "prev_hash 接不上：链在此处断裂")
-            if not event.verify_self():
+            if event.hash.startswith(HMAC_PREFIX) and not use_key:
+                return ChainVerification(
+                    False, event.seq,
+                    "该链使用链密钥（hmac-sha256）写入，但校验时未提供密钥——验不过")
+            if not event.verify_self(use_key):
                 return ChainVerification(False, event.seq, "条目内容与哈希不符（内容被改动过）")
             prev = event.hash
         anchor = self._repo.load_anchor()

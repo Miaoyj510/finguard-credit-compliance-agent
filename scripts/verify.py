@@ -140,6 +140,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "模型网关与云端接入（选型轴①：出域白名单 / 熔断降级 / 成本计量）",
         "modules": ["tests.test_llm_gateway"],
     },
+    "chain": {
+        "slice": 9.5,
+        "desc": "链密钥（FINGUARD_CHAIN_KEY）与 revision 列（改写留痕）",
+        "modules": ["tests.test_chain_key"],
+    },
     "gate8": {
         "slice": 9.4,
         "desc": "GATE-8 上线前提清单、检查器与 Runbook（生产就绪交付物）",
@@ -170,6 +175,7 @@ SLICE_TITLES = {
     9.2: "模型网关与云端接入（选型轴①）",
     9.3: "身份与鉴权（权限矩阵 / 会话 / 签核令牌）",
     9.4: "GATE-8 上线前提与 Runbook（生产就绪交付物）",
+    9.5: "链密钥与 revision 列（改写留痕）",
 }
 
 GREEN = "\033[92m"

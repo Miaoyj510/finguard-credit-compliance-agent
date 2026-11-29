@@ -146,14 +146,14 @@
     {
       "id": "G8-15",
       "group": "评审追加 · 链密钥",
-      "requirement": "链密钥 FINGUARD_CHAIN_KEY 真正生效（环境变量被读取并参与哈希）",
+      "requirement": "链密钥真正参与哈希（HMAC-SHA256，不是光有个常量名）",
       "check": "file_contains",
       "params": {
-        "file": "src/finguard/storage/persistence.py",
-        "pattern": "getenv\\([^\\n]*FINGUARD_CHAIN_KEY"
+        "file": "src/finguard/storage/event_log.py",
+        "pattern": "hmac\\.new"
       },
       "basis": "[4]",
-      "note": "尚未实现：哈希链当前只防朴素篡改，不抵御「掌握算法 + 库权限 + 重算锚点」"
+      "note": "切片 9.5 落地：HMAC 模式写入的行带 hmac-sha256: 前缀；无密钥校验判不过（fail-closed）"
     },
     {
       "id": "G8-16",
@@ -164,10 +164,23 @@
         "file": "src/finguard/storage/persistence.py",
         "pattern": "revision\\s+(TEXT|INTEGER)"
       },
-      "basis": "[4]"
+      "basis": "[4]",
+      "note": "切片 9.5 落地：revision 列 + 历史版本表；老库自动补列并把旧稿补进历史"
     },
     {
       "id": "G8-17",
+      "group": "评审追加 · 链密钥",
+      "requirement": "链密钥来自环境变量且只留在内存（不落盘、不入库）",
+      "check": "file_contains",
+      "params": {
+        "file": "src/finguard/storage/event_log.py",
+        "pattern": "FINGUARD_CHAIN_KEY"
+      },
+      "basis": "[4]",
+      "note": "切片 9.5 落地：密钥只经环境变量注入；库字节里搜不到密钥本身（已断言）"
+    },
+    {
+      "id": "G8-18",
       "group": "评审追加 · 金标",
       "requirement": "金标陷阱件批次（识读率 / 认同率具备证伪力）",
       "check": "manual",
@@ -175,7 +188,7 @@
       "note": "协议 v1.2 §10 已定规格（四类陷阱各 ≥2），放量批次执行"
     },
     {
-      "id": "G8-18",
+      "id": "G8-19",
       "group": "评审追加 · 金标",
       "requirement": "缺事实降级第三判据样本（缺失字段须选在规则实际引用的字段上）",
       "check": "manual",
@@ -183,7 +196,7 @@
       "note": "需一组「缺事实字段恰被规则引用」的样本，否则第三判据恒真"
     },
     {
-      "id": "G8-19",
+      "id": "G8-20",
       "group": "评审追加 · 演练",
       "requirement": "P-11 staging 演练记录含 image_digest",
       "check": "manual",
