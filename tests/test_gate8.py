@@ -111,6 +111,42 @@ class TestCheckerHonesty(unittest.TestCase):
         self.assertEqual(outcome["status"], gate8.STATUS_FAIL)
         self.assertIn("告警分级", outcome["detail"])
 
+    def test_禁止模式遇文件缺失不得判达标(self):
+        """评审修正：`file_missing_pattern` 遇文件不存在返回「达标」
+        （视为不含）是永真路径——目标被删/改名后该项永远绿灯。"""
+        outcome = gate8.check_item({
+            "check": "file_missing_pattern",
+            "params": {"file": os.path.join(self.tmp, "已被改名.py"),
+                       "pattern": "API_KEY"},
+        })
+        self.assertEqual(outcome["status"], gate8.STATUS_FAIL,
+                         "文件都不存在，凭什么判「不含密钥 = 达标」？")
+
+    def test_strict_未评测也不放行(self):
+        """评审修正：--strict 只拦「未达标」的话，G8-15/16 落地后 CI 会在
+        10 项外部证据仍欠着时变绿——未评测 ≠ 达标必须落到退出码上。"""
+        cfg = self._write("pending.json", json.dumps({
+            "gate": "T", "version": "t",
+            "items": [{"id": "T-01", "group": "g", "requirement": "r",
+                       "check": "manual", "basis": "[4]", "note": "n"}],
+        }, ensure_ascii=False))
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate8.main(["--config", cfg, "--strict"]), 1,
+                             "全部「未评测」时 strict 必须非零退出")
+
+    def test_strict_全达标才绿灯(self):
+        good = self._write("ok.py", 'import os\nKEY = os.getenv("X")\n')
+        cfg = self._write("ok.json", json.dumps({
+            "gate": "T", "version": "t",
+            "items": [{"id": "T-01", "group": "g", "requirement": "r",
+                       "check": "file_contains", "basis": "[4]",
+                       "params": {"file": good, "pattern": "getenv"}}],
+        }, ensure_ascii=False))
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate8.main(["--config", cfg, "--strict"]), 0)
+
 
 class TestPrerequisiteList(unittest.TestCase):
     def setUp(self):

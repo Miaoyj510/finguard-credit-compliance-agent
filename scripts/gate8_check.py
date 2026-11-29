@@ -17,7 +17,9 @@
 
     python scripts/gate8_check.py                 # 打印清单与判定
     python scripts/gate8_check.py --json out.json # 存档 JSON
-    python scripts/gate8_check.py --strict        # 有「未达标」项则退出码 1
+    python scripts/gate8_check.py --strict        # 非「通过」一律退出码 1
+                                                  #（未达标与未评测都拦——
+                                                  # 未评测 ≠ 达标，评审修正）
 """
 from __future__ import annotations
 
@@ -56,8 +58,10 @@ def _code_only(path: str, text: str) -> str:
     纯文本匹配会把这句**注释**当成「能力已实现」，判出一个假阳性。
     评审方把这类叫「永真断言」：查的是**代码**，不是**提到过**。
     """
-    if not path.endswith(".py"):
+    if not path.endswith((".py", ".yml", ".yaml")):
         return text
+    # yml/yaml：整行 # 注释同样剥掉（评审补充——compose 的历史缺陷说明
+    # 写在注释里，含旧模式字样，不剥会喂给「提到过」假阳性）
     # 注：这里**不剥 docstring**——正则剥三引号块会因配对错位把整个文件吞掉
     # （实测踩过）。改为「模式本身带代码级特征」：例如要求出现
     # getenv("FINGUARD_CHAIN_KEY") 而不是光出现 FINGUARD_CHAIN_KEY，
@@ -128,7 +132,11 @@ def check_item(item: Dict[str, Any]) -> Dict[str, Any]:
         text = _code_only(path, _read(path))
         pattern = params.get("pattern", "")
         if not text:
-            return {"status": STATUS_OK, "detail": "文件不存在（视为不含）"}
+            # 文件不存在不是「不含」——是检查前提坏了（评审修正）。
+            # 缺文件判「达标」正是本检查器反对的永真路径：
+            # 目标被删/改名后，这一项会永远绿灯，而且没人知道。
+            return {"status": STATUS_FAIL, "detail": "文件不存在：%s（无法判定）"
+                    % params.get("file")}
         if re.search(pattern, text):
             return {"status": STATUS_FAIL,
                     "detail": "%s 中出现了不该出现的内容 /%s/" % (params.get("file"), pattern)}
@@ -210,10 +218,16 @@ def _print(report: Dict[str, Any]) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for _stream in ("stdout", "stderr"):   # Windows GBK 控制台打 ✓/— 会炸（同 run_eval.py）
+        try:
+            getattr(sys, _stream).reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="GATE-8 上线前提检查")
     parser.add_argument("--config", default=None, help="前提清单路径")
     parser.add_argument("--json", default=None, help="把结果写成 JSON")
-    parser.add_argument("--strict", action="store_true", help="有「未达标」项则退出码 1")
+    parser.add_argument("--strict", action="store_true",
+                        help="非「通过」即退出码 1（未达标与未评测都拦）")
     args = parser.parse_args(argv)
 
     report = run_check(args.config)
@@ -226,7 +240,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with io.open(path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         print("已存档：%s" % os.path.relpath(path, ROOT))
-    if args.strict and report["overall"] == "未通过":
+    # --strict 语义（评审修正）：GATE-8 是上线闸门，不是缺陷看板——
+    # 「未达标」和「未评测」都不得放行。只拦「未通过」的话，等 G8-15/16
+    # 落地后 CI 会在 10 项外部证据仍欠着的情况下变绿，正是本检查器自己
+    # 反对的「未评测当达标」。
+    if args.strict and report["overall"] != "通过":
         return 1
     return 0
 

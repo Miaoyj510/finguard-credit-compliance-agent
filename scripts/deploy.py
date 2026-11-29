@@ -230,6 +230,18 @@ def docker_available() -> bool:
     return bool(result["ok"])
 
 
+def image_digest(root: str, tag: str) -> str:
+    """镜像内容摘要（Runbook §5 承诺的可比对字段，评审 9.4 落地）。
+
+    同一个 tag 先后指向两个不同镜像时，「重复执行无变更」必须能证明
+    比的是**同一个内容**——只记 tag 证不了这件事（G8-19 的机器侧前提）。
+    docker 不可用/镜像不存在时返回空串，不编。
+    """
+    result = run(["docker", "image", "inspect", "--format", "{{.Id}}",
+                  "%s:%s" % (IMAGE_NAME, tag)])
+    return result["stdout"].strip() if result["ok"] else ""
+
+
 def health_check(host_port: int, timeout: float = 5.0) -> Dict[str, Any]:
     """打健康检查端点。"""
     url = "http://127.0.0.1:%d/api/health" % host_port
@@ -268,11 +280,11 @@ def _record(root: str, env: str, action: str, tag: str, ok: bool,
     # 部署记录是长期留存的本地文件——「先记进去再说」会把环境变量
     # （未来可能是密钥）变成潜伏的泄漏面。加字段必须在这里显式列出。
     if extra:
-        for key in ("changed", "previous_tag"):
+        for key in ("changed", "previous_tag", "image_digest"):
             if key in extra:
                 record[key] = extra[key]
         dropped = sorted(k for k in extra
-                         if k not in ("changed", "previous_tag"))
+                         if k not in ("changed", "previous_tag", "image_digest"))
         if dropped:
             sys.stderr.write("⚠ 部署记录丢弃非白名单字段：%s\n"
                              % "、".join(dropped))
@@ -306,9 +318,11 @@ def cmd_up(root: str, env: str, tag: str, dry_run: bool) -> int:
     # 记录里不写 env_pairs（评审 9.1 修正）：tag/env/project 已有专列字段，
     # 而「把环境变量原样记进日志」是一条敞着的通道——今天都是非密钥，
     # 明天谁往里塞 FINGUARD_MASK_SALT 就同时违反「脚本不打印密钥」与 PRD 11.2。
+    digest = "" if dry_run else image_digest(root, tag)
     _record(root, env, "up", tag, result["ok"],
             detail=plan["reason"], extra={"changed": plan["changed"],
-                                         "previous_tag": current},
+                                         "previous_tag": current,
+                                         "image_digest": digest},
             dry_run=dry_run)
     print("部署 %s:%s → %s（%s）" % (IMAGE_NAME, tag,
                                      "成功" if result["ok"] else "失败", plan["reason"]))
