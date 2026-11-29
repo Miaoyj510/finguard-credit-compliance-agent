@@ -266,6 +266,7 @@ class EventLog:
         """
         use_key = self._chain_key if key is None else key
         prev = GENESIS_HASH
+        saw_hmac = False
         for index, event in enumerate(self._events):
             if event.seq != index + 1:
                 return ChainVerification(
@@ -275,10 +276,21 @@ class EventLog:
                 return ChainVerification(
                     False, event.seq, "prev_hash 接不上：链在此处断裂"
                 )
-            if event.hash.startswith(HMAC_PREFIX) and not use_key:
+            is_hmac = event.hash.startswith(HMAC_PREFIX)
+            if is_hmac and not use_key:
                 return ChainVerification(
                     False, event.seq,
                     "该链使用链密钥（hmac-sha256）写入，但校验时未提供密钥——验不过")
+            # 降级检测（评审 9.5 修正）：逐行按前缀选算法意味着——把 hmac 行
+            # **改写成裸 sha256** 就能骗过一个「两种算法都接受」的校验器。
+            # 单向规则堵这条路：链里出现第一条 hmac 行之后，**不允许再出现
+            # 裸行**（新行只会更强，不会更弱）。
+            if saw_hmac and not is_hmac:
+                return ChainVerification(
+                    False, event.seq,
+                    "算法降级：seq %d 之前已有 hmac-sha256 行，此处却出现裸 sha256 行"
+                    % event.seq)
+            saw_hmac = saw_hmac or is_hmac
             if not event.verify_self(use_key):
                 return ChainVerification(
                     False, event.seq, "条目内容与哈希不符（内容被改动过）"

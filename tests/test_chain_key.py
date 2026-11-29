@@ -56,6 +56,79 @@ class ChainKeyFixture(unittest.TestCase):
             org_level="二级分行", business_date="2026-10-28", stage="S0_RECEIVED")
 
 
+class TestDowngradeGuards(ChainKeyFixture):
+    """评审 9.5 加固：逐行选算法必须配一条单向规则，锚点必须 keyed。"""
+
+    def test_裸行跟在hmac行后判算法降级(self):
+        """逐行按前缀选算法 = 把 hmac 行重写成裸 sha256 即可绕过的入口。
+        规则：出现第一条 hmac 行后不允许再出现裸行（链只会更强）。"""
+        self._case()
+        plain = SqliteEventLog(self.repo, chain_key="")
+        plain.append("FG-1", "case_received", {"x": 1})       # 旧式裸行（legacy 允许）
+        self.log.append("FG-1", "gate_signed", {"g": "A"})    # keyed 行
+        plain.append("FG-1", "opinion_drafted", {"x": 3})     # 攻击者补写的裸行
+        result = self.log.verify()
+        self.assertFalse(result.ok)
+        self.assertIn("降级", result.reason)
+
+    def test_内存日志同样检降级(self):
+        log = EventLog()
+        log.append("FG-1", "a", {})
+        log.append("FG-1", "b", {}, key=KEY)
+        log.append("FG-1", "c", {})
+        result = log.verify(key=KEY)
+        self.assertFalse(result.ok)
+        self.assertIn("降级", result.reason)
+
+    def test_锚点被改写时proof拦住截断(self):
+        """锚点此前是普通行：拆触发器 → 删尾 → 把锚点改成新链尾，
+        截断检测就失效了。proof 绑密钥后，没有密钥写不出合法锚点。"""
+        self._case()
+        for i in range(4):
+            self.log.append("FG-1", "case_received", {"i": i})
+        conn = sqlite3.connect(self.path)
+        conn.execute("DROP TRIGGER events_no_delete")
+        conn.execute("DELETE FROM events WHERE seq > 2")
+        row = conn.execute("SELECT hash FROM events WHERE seq=2").fetchone()
+        conn.execute("UPDATE chain_anchor SET seq=2, hash=? WHERE id=1", (row[0],))
+        conn.commit()
+        conn.close()
+        result = self.log.verify()
+        self.assertFalse(result.ok, "锚点被改写后仍报 ok——proof 没起作用")
+        self.assertIn("证明", result.reason)
+
+    def test_历史版本表只追加(self):
+        """改写留痕的承诺死法之一就是历史表本身可改——必须有同款触发器。"""
+        repo = self.repo
+        repo.save_case("FG-H", case_type="t", product_type="p", org_level="o",
+                       business_date="2026-01-01", stage="S1")
+        repo.save_opinion("FG-H", {"opinion_id": "OP-1", "rationale": "初稿"})
+        repo.save_opinion("FG-H", {"opinion_id": "OP-1", "rationale": "改写"})
+        with self.assertRaises(sqlite3.IntegrityError):
+            repo._conn.execute(
+                "UPDATE opinion_revisions SET payload='{}' WHERE revision=1")
+        with self.assertRaises(sqlite3.IntegrityError):
+            repo._conn.execute(
+                "DELETE FROM opinion_revisions WHERE revision=1")
+        repo.close()
+
+    def test_内容未变的重存不递增版本(self):
+        """评审裁决（确认问题 ③）：幂等重存不 bump、不写历史——
+        否则重试/双击把版本计数变成噪声，「被改过 N 次」不再可信。"""
+        repo = self.repo
+        repo.save_case("FG-I", case_type="t", product_type="p", org_level="o",
+                       business_date="2026-01-01", stage="S1")
+        first = repo.save_opinion("FG-I", {"opinion_id": "OP-1", "rationale": "同一份"})
+        again = repo.save_opinion("FG-I", {"opinion_id": "OP-1", "rationale": "同一份"})
+        self.assertEqual(first, 1)
+        self.assertEqual(again, 1, "内容没变却 bump 了版本")
+        self.assertEqual(len(repo.load_opinion_revisions("FG-I", "OP-1")), 1)
+        changed = repo.save_opinion("FG-I", {"opinion_id": "OP-1", "rationale": "改写"})
+        self.assertEqual(changed, 2)
+        self.assertEqual(len(repo.load_opinion_revisions("FG-I", "OP-1")), 2)
+        repo.close()
+
+
 class TestChainKey(ChainKeyFixture):
     def test_有密钥时写入的是hmac(self):
         self._case()

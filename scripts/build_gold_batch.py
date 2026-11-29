@@ -19,8 +19,10 @@
 
 用法::
 
-    python scripts/build_gold_batch.py --count 200 --seed 20261210 --prefix FG-D
-    python scripts/build_gold_batch.py --count 40 --seed 20261260 --prefix FG-E --shard W2
+    python scripts/build_gold_batch.py --count 200 --seed 20261601 --prefix FG-D
+
+分包（W2/W3/W4/W5）由同一次生成自动切在 `shards/` 下——「一次生成、按周开包」，
+不支持只出单包（单包会破坏 seed 区间登记与陷阱布局的确定性）。
 """
 from __future__ import annotations
 
@@ -206,7 +208,6 @@ def main(argv=None) -> int:
     ap.add_argument("--prefix", default="FG-D")
     ap.add_argument("--out", default=os.path.join(ROOT, "data", "gold", "batch2"))
     ap.add_argument("--traps-per-kind", type=int, default=2)
-    ap.add_argument("--shard", default="", help="只出某一批（如 W2）")
     ap.add_argument("--registry", default=SEED_REGISTRY,
                     help="seed 区间登记表（防重叠）；测试用独立登记表")
     args = ap.parse_args(argv)
@@ -225,17 +226,23 @@ def main(argv=None) -> int:
     cases = list(generate_cases(rules, count=args.count, seed=args.seed,
                                 case_prefix=args.prefix))
 
-    # 2) 末尾若干号位改造成陷阱件
+    # 2) 号位改造成陷阱件
     kinds = [TrapKind.MISSING_FACT.value, TrapKind.CONTRADICTION.value,
              TrapKind.MISMATCH.value, TrapKind.AMBIGUOUS_VERSION.value]
     trap_cases = []
-    # 号位从**全批倒序**找：陷阱件要求特定的产品/机构（如版本歧义件要求
-    # 产品落在重叠规则的适用范围内），只盯尾部会一个都挑不出来。
+    # 号位候选顺序按 seed 打乱（评审 9.6 修正）：原先「从尾部倒序找」让
+    # 8 个陷阱全部落在批次末尾（0183–0200），标注人按位置就能猜中——
+    # 陷阱的判别力建立在**位置不可预期**上。打乱是确定性的（同 seed 同布局），
+    # 复现与审计都不受影响。
+    import random as _random
     used_positions = set()
     for kind in kinds:
         for _ in range(args.traps_per_kind):
+            order = list(range(len(cases)))
+            _random.Random(
+                "%s|%s|%d" % (args.prefix, kind, args.seed)).shuffle(order)
             chosen = None
-            for index in reversed(range(len(cases))):
+            for index in order:
                 if index in used_positions:
                     continue
                 try:
@@ -301,7 +308,10 @@ def main(argv=None) -> int:
         "count": len(cases),
         "batch_seed_range": [args.seed, args.seed + len(cases) - 1],
         "trap_counts": trap_counts,
-        "trap_case_ids": sorted(trap_ids),
+        # 陷阱号段清单**不进公开 manifest**（评审 9.6 修正）：committed 清单里
+        # 列出 trap_case_ids，等于直接告诉标注人「这 8 件要特别小心」——
+        # 陷阱的判别力建立在不可预期上。号段可由 `_secret/trap_truth.jsonl`
+        # 的 case_id 直接读出，公开侧只留数量。
         "trap_truth_path": "_secret/trap_truth.jsonl",
         "trap_truth_note": (
             "陷阱件真值**不入库**（`_secret/` 在 .gitignore 里），由非标注方"
