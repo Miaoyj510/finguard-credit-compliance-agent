@@ -146,8 +146,8 @@ B 侧盲标由评审方组织两个未受染的独立标注代理完成；A 侧�
 
 **行，而且我测了，不是写的。**
 四个场景（SQLite / postgres × 50 / 100 并发）**错误率全部 0%**，
-SQLite 形态 100 并发 1 161 RPS、P95 73.65 ms；
-postgres 形态 100 并发 481 RPS、P95 667.62 ms（每读一次过一次网络往返）。
+SQLite 形态 100 并发 1 009 RPS、P95 206.57 ms；
+postgres 形态 100 并发 674 RPS、P95 478.51 ms（每读一次过一次网络往返）。
 **边界我也说了**：这是**本机演示形态**的数字，**不是云上规格**；
 staging 复测、模型调用路径的并发、峰值持续时长**都还没做**。
 
@@ -213,11 +213,12 @@ staging 复测、模型调用路径的并发、峰值持续时长**都还没做*
 | GATE-8 | **达标 10 / 未达标 0 / 未评测 10** | `python scripts/gate8_check.py` |
 | postgres 存储契约 | **38 / 38**（同一套断言跑两个后端） | `python scripts/pg_check.py` |
 | 界面取数链路 | **14 项全通** | `python scripts/ui_check.py` |
-| 并发（SQLite / 100 并发） | **0% 错误 · 1 161 RPS · P95 73.65 ms** | `docs/reports/LOAD_TEST_SUMMARY.md` |
-| 并发（postgres / 100 并发） | **0% 错误 · 481 RPS · P95 667.62 ms** | 同上 |
+| 并发（SQLite / 100 并发） | **0% 错误 · 1 009 RPS · P95 206.57 ms** | `docs/reports/LOAD_TEST_SUMMARY.md` |
+| 并发（postgres / 100 并发） | **0% 错误 · 674 RPS · P95 478.51 ms** | 同上 |
 | 灰度四档 | 比例全部在容差内；**回滚 0.21 秒** | `docs/reports/release_drill.md` |
 | RTO / RPO（备份恢复路径） | **0.28 秒 / 1.14 秒** | `docs/reports/dr_drill.md` |
 | 第三判据判别力 | 评测集 5/5、陷阱件 4/4 **有判别力**（非恒真） | `docs/reports/third_criterion_check.md` |
+| PRD 回填（实测） | 单件 CPU **203.1 ms**；单件 LLM **5 次 × 1042 token**；**单件模型成本 0.0118 元**（公开定价折算，非合同价）；文件库事件写入 **1 611 条/秒** | `docs/reports/prd_backfill.md` |
 | 金标双盲（W2 样本口径） | **A↔B 案件级 37/38 · 核心两字段 38/38 · B↔真值 40/40（陷阱识读 2/2）** | `scripts/compare_gold.py` / ARBITRATION B1-009-⑤ |
 
 **公开数据对标（引用时必须带来源编号）**：工行「AI 智审」36 万条 / 采纳率 98.6% [18]；

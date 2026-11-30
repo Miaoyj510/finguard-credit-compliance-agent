@@ -170,6 +170,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "生产形态落地包（压测 / 灰度路由 / 演练 / 判别力检查）",
         "modules": ["tests.test_release_drills"],
     },
+    "backfill": {
+        "slice": 10.2,
+        "desc": "PRD 回填实测（W7/W8：容量口径 / 成本模型 / RTO·RPO / TB-18）",
+        "modules": ["tests.test_measure_for_prd"],
+    },
     "oidc": {
         "slice": 10.1,
         "desc": "OIDC 授权码流程（本地 mock IdP 端到端验证 · 机构真实 IdP 仍未接入）",
@@ -200,6 +205,7 @@ SLICE_TITLES = {
     9.7: "签核动作落库 / 第五层可查 / 标注辅助器 / 端到端演示",
     9.8: "存储后端契约（postgres 适配器）与界面接真数据",
     10.1: "生产形态落地包（压测 / 灰度回滚 / 主备切换 / 判别力检查）",
+    10.2: "PRD 回填实测（容量口径 / 成本模型 / RTO·RPO / TB-18）",
 }
 
 GREEN = "\033[92m"

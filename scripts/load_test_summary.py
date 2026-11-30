@@ -36,11 +36,16 @@ def _reconfigure_streams() -> None:
 def collect() -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for path in sorted(glob.glob(os.path.join(REPORT_DIR, "load_test_*.json"))):
+        name = os.path.basename(path)
+        # 排除演示跑批的产物（load_test_demo.*）——它是**短窗试跑**，
+        # 混进汇总表会让人以为「同一档并发有两组数」，反而添乱。
+        if "demo" in name:
+            continue
         try:
             data = json.load(io.open(path, encoding="utf-8"))
         except Exception:
             continue
-        backend = "postgres" if "postgres" in os.path.basename(path) else "SQLite"
+        backend = "postgres" if "postgres" in name else "SQLite"
         rows.append({
             "文件": os.path.basename(path),
             "后端": backend,

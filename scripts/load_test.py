@@ -44,9 +44,17 @@ REPORT_DIR = os.path.join(ROOT, "docs", "reports")
 PUBLIC_PRICE_IN = 1.00        # 输入
 PUBLIC_PRICE_OUT = 4.00       # 输出
 
-#: 单次审查意见生成的**典型 token 量**（自建评测集口径；见 docs/PRD 12.2）
-TYPICAL_TOKENS_IN = 6000
-TYPICAL_TOKENS_OUT = 1500
+#: 单次模型调用的 token 量（**实测**，切片 10.2 · PRD v1.5 回填）：
+#: 用真实提示词构造器（llm/prompts.build_user_prompt：一条规则 + 字段口径对照
+#: + 9 项事实 + 1 条制度片段）真调一次 MiniMax-M2.5 量得。
+#: 复现：python scripts/measure_for_prd.py
+#: 口径：自建评测集口径；**不是**行业公开值。
+TYPICAL_TOKENS_IN = 604
+TYPICAL_TOKENS_OUT = 438
+
+#: 单件业务件的模型调用次数（**实测**：提示词逐条规则拼装 → 调用次数 = 绑定规则数，
+#: FG-D 合成案件批次 192 件全部为 5 条绑定规则）。
+CALLS_PER_CASE = 5
 
 
 def _reconfigure_streams() -> None:
@@ -210,8 +218,8 @@ def cost_model(rps: float, concurrency: int) -> Dict[str, Any]:
     """容量与成本模型（**公开定价折算，非合同价**）。"""
     per_case_cost = ((TYPICAL_TOKENS_IN * PUBLIC_PRICE_IN
                       + TYPICAL_TOKENS_OUT * PUBLIC_PRICE_OUT) / 1_000_000.0)
-    # 业务口径：每件业务件约 3 次模型调用（事实抽取 + 意见生成 + 摘要）
-    calls_per_case = 3
+    # 业务口径：**实测**每件业务件 5 次模型调用（= 绑定规则数，逐条规则拼提示词）
+    calls_per_case = CALLS_PER_CASE
     cases_per_hour = rps * 3600 / 12.0     # 只读 API 每次请求约对应 1/12 件业务的读放大
     return {
         "口径": "公开定价折算，非合同价；单价 元/百万 token",
@@ -219,6 +227,7 @@ def cost_model(rps: float, concurrency: int) -> Dict[str, Any]:
         "输出单价_元每百万": PUBLIC_PRICE_OUT,
         "单次模型调用token": {"输入": TYPICAL_TOKENS_IN, "输出": TYPICAL_TOKENS_OUT},
         "单次调用成本_元": round(per_case_cost, 6),
+        "单件业务件调用次数_实测": CALLS_PER_CASE,
         "单件业务件模型调用次数": calls_per_case,
         "单件业务件模型成本_元": round(per_case_cost * calls_per_case, 6),
         "峰值RPS": round(rps, 2),
