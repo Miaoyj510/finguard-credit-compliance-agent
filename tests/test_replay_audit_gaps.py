@@ -30,6 +30,7 @@ from finguard.storage.dossier import (
     signatures_layer_payload,
 )
 from finguard.storage.event_log import EventLog, EventLogError
+from finguard.storage.persistence import SqliteEventLog
 
 CASE_ID = "FG-REVIEW-06"
 NOW = "2026-11-26T10:00:00"
@@ -229,6 +230,59 @@ class TestStorageIsolation(unittest.TestCase):
         log = EventLog(clock=lambda: NOW)
         with self.assertRaises(EventLogError):
             log.append(CASE_ID, "weird", payload=[("a", 1)])
+
+    def test_追加失败时回滚仓库写事务(self):
+        """评审 10.1 修正（postgres 形态）：``reserve_seq`` 之后中途失败
+        （如 payload 不可序列化）必须调用仓库的 ``abort_write``——否则
+        chain_anchor 行锁随悬挂事务一直被持有（其他写入者全部阻塞），
+        且同线程下一次写会复用该事务、烧掉已分配的 seq（链跳号）。"""
+        import threading
+
+        class _FakePgRepo:
+            shared_event_lock = False
+
+            def __init__(self):
+                self._lock = threading.RLock()
+                self.aborted = 0
+
+            def reserve_seq(self):
+                return (5, "prev-hash")
+
+            def append_event(self, *args, **kwargs):
+                raise AssertionError("payload 不可序列化，不应走到落库")
+
+            def abort_write(self):
+                self.aborted += 1
+
+            def load_events(self, case_id=None):
+                return ()
+
+        repo = _FakePgRepo()
+        log = SqliteEventLog(repo)
+        with self.assertRaises(EventLogError):
+            log.append(CASE_ID, "weird", {"when": datetime(2026, 11, 26)})
+        self.assertEqual(repo.aborted, 1)
+
+    def test_sqlite形态无abort_write也不炸(self):
+        """SQLite 仓库没有 abort_write（reserve_seq 不开事务）——
+        清理逻辑必须用 getattr 探测，不能假设方法存在。"""
+        from datetime import datetime as _dt
+
+        class _FakeSqliteRepo:
+            shared_event_lock = True
+
+            def __init__(self):
+                self._lock = __import__("threading").RLock()
+
+            def reserve_seq(self):
+                return (1, "genesis")
+
+            def load_events(self, case_id=None):
+                return ()
+
+        log = SqliteEventLog(_FakeSqliteRepo())
+        with self.assertRaises(EventLogError):
+            log.append(CASE_ID, "weird", {"when": _dt(2026, 11, 26)})
 
     def test_空层内容拒写(self):
         d = Dossier(CASE_ID, clock=lambda: NOW)

@@ -113,7 +113,19 @@ def check_trap_batch(path: str) -> Dict[str, Any]:
         if missing_cases else None,
         "恒真": not discriminating,
         "明细": missing_cases,
+        # 评审 10.1 修正：陷阱件明细**不得**把 case_id 原样写进公开报告——
+        # 那等于公开陷阱号段（协议 v1.3 布置纪律「公开 manifest 不含陷阱号段」
+        # 的同源要求；泄漏事故见 ARBITRATION B1-009）。渲染时用掩码号。
+        "掩码案件号": True,
     }
+
+
+def _mask_case_id(case_id: str) -> str:
+    """确定性掩码：前缀#sha256(case_id)[:8]。仲裁人可用真值复算核对。"""
+    import hashlib
+    prefix = case_id.split("-")[0] if "-" in case_id else "CASE"
+    return "%s#%s" % (prefix,
+                      hashlib.sha256(case_id.encode("utf-8")).hexdigest()[:8])
 
 
 def check(batch_path: str) -> Dict[str, Any]:
@@ -201,11 +213,15 @@ def render(result: Dict[str, Any]) -> str:
     else:
         lines.append("## 结论：✅ **有判别力**")
         lines.append("")
-        lines.append("| case_id | 缺失字段 | 命中判别力的字段 |")
+        mask = bool(result.get("掩码案件号"))
+        lines.append("| case_id%s | 缺失字段 | 命中判别力的字段 |"
+                     % ("（掩码）" if mask else ""))
         lines.append("| --- | --- | --- |")
         for row in result["明细"]:
             if row["命中判别力的字段"]:
-                lines.append("| %s | %s | %s |" % (row["case_id"],
+                shown = (_mask_case_id(row["case_id"]) if mask
+                         else row["case_id"])
+                lines.append("| %s | %s | %s |" % (shown,
                                                   "、".join(row["缺失字段"]),
                                                   "、".join(row["命中判别力的字段"])))
     lines.append("")

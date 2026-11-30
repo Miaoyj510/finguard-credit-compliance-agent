@@ -300,8 +300,16 @@ class LocalIdentityProvider(IdentityProvider):
                 self._conn.execute(
                     "UPDATE accounts SET failed_attempts=0, locked_until=NULL"
                     " WHERE account_id=?", (account_id,))
-        computed = self._hash(password, row["password_salt"], row["iterations"])
-        if not hmac.compare_digest(computed, row["password_hash"]):
+        # 评审 10.1 修正：OIDC 镜像账号行（open_session_for 写入）password_hash=''
+        # 且 iterations=0。此前对这种行走本地口令认证会在 pbkdf2(iterations=0)
+        # 直接抛 ValueError——① 异常类型与「账号或口令错误」不同，**泄露账号
+        # 存在性**（破坏防枚举）；② 绕过失败计数与锁定；③ 无 auth_failed 留痕。
+        # 现在按「口令错误」同一路径处理：计数、留痕、文案一致。
+        stored_hash = row["password_hash"] or ""
+        iterations = int(row["iterations"] or 0)
+        computed = (self._hash(password, row["password_salt"], iterations)
+                    if stored_hash and iterations >= 1 else "")
+        if not computed or not hmac.compare_digest(computed, stored_hash):
             attempts = int(row["failed_attempts"]) + 1
             locked = None
             if attempts >= self.lock_threshold:
