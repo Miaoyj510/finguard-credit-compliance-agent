@@ -40,10 +40,15 @@
 
 ## 结论：✅ **有判别力**
 
-| case_id | 缺失字段 | 命中判别力的字段 |
+> ⚠ 评审 10.1 修正（B1-009）：本表原先**明文列出了陷阱件案号**——公开报告
+> 泄漏陷阱号段，违反协议 v1.3 布置纪律的同源要求。现改为**掩码号**
+> （`FG#sha256(case_id)[:8]`，仲裁人可用 `_secret/` 真值复算核对）；
+> git 历史中的原文无法撤回，泄漏影响与缓解见 ARBITRATION B1-009。
+
+| case_id（掩码） | 缺失字段 | 命中判别力的字段 |
 | --- | --- | --- |
-| FG-D-0051 | monthly_revenue | monthly_revenue |
-| FG-D-0001 | monthly_revenue | monthly_revenue |
-| FG-D-0177 | monthly_revenue | monthly_revenue |
-| FG-D-0109 | monthly_revenue | monthly_revenue |
+| FG#3d1453d1 | monthly_revenue | monthly_revenue |
+| FG#363a655d | monthly_revenue | monthly_revenue |
+| FG#db5b7221 | monthly_revenue | monthly_revenue |
+| FG#45ecf9c9 | monthly_revenue | monthly_revenue |
 

@@ -218,6 +218,13 @@ class SynthCase:
                 "severity_appropriate",
                 "is_false_positive",
             ],
+            # ⚠ 评审 10.1 披露（B1-009）：这里的三个判断性字段枚举是**旧版**
+            # （缺「不适用」），与协议 v1.1 §3.3~3.5 及 LABEL_SCALES 不一致——
+            # 人工裁判照包内 scale 标注会没有「不适用」出口。
+            # **不在本轮修**：改这里会改变任务包字节，打断存量批次（pack-b /
+            # batch-d）的逐字节重放链（审计红线）。处置：标注一律以
+            # GOLD_LABELING.md §3 为准（包内 scale 仅示意）；代码修正随
+            # **下一次放量批次**一起做（新批次新字节，同轮登记 repro 基线）。
             "scale": {
                 "fact_recognition_ok": "对 | 错 | 缺漏",
                 "rule_applicability": "同意 | 不同意（请注明）",

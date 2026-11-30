@@ -348,6 +348,15 @@ class PostgresRepository:
         self._local.write_conn = conn
         return conn
 
+    def abort_write(self) -> None:
+        """放弃进行中的写事务（回滚 + 归还连接）。
+
+        reserve_seq 之后、append_event 提交之前出异常时由
+        ``SqliteEventLog.append`` 调用——否则 chain_anchor 行锁随悬挂事务
+        一直被持有，其他写入者全部阻塞，且已分配的 seq 被烧掉（链跳号）。
+        """
+        self._release_write(commit=False)
+
     def _release_write(self, commit: bool = True) -> None:
         conn = getattr(self._local, "write_conn", None)
         if conn is None:

@@ -65,7 +65,18 @@ def main(argv=None) -> int:
 
     trap_ids = set()
     if not args.include_traps:
-        for item in _read_jsonl(os.path.join(batch_dir, "_secret", "trap_truth.jsonl")):
+        secret_path = os.path.join(batch_dir, "_secret", "trap_truth.jsonl")
+        if not os.path.exists(secret_path):
+            # 评审 10.1 修正：此前缺 _secret 文件时 trap_ids 静默为空——
+            # 「自动排除陷阱件」这条纪律在任何没有真值的机器上**悄悄失效**，
+            # 生成方会把陷阱件当普通件标掉。排除不了就必须停下来，
+            # 这是 fail-closed，不是可选项。
+            print("拒绝标注：找不到陷阱真值 %s ——无法排除陷阱件。\n"
+                  "  本脚本只应在**持有 _secret 的实现方机器**上跑；\n"
+                  "  确要连陷阱一起标（如非标注方判分复核），显式加 --include-traps。"
+                  % secret_path)
+            return 2
+        for item in _read_jsonl(secret_path):
             trap_ids.add(item["case_id"])
 
     annotator = MaterialAnnotator()

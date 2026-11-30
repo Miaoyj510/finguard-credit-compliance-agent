@@ -147,9 +147,16 @@ class TestThirdCriterionCheck(unittest.TestCase):
         self.assertEqual(result["有判别力样本数"], result["缺事实样本数"])
 
     def test_陷阱件批次同样有判别力(self):
-        result = self.mod.check_trap_batch(
-            os.path.join(ROOT, "data", "gold", "batch-d", "_secret",
-                         "trap_truth.jsonl"))
+        # 评审 10.1 修正：陷阱真值在 `_secret/`（.gitignore，只在实现方/仲裁人
+        # 本机）。缺文件的机器上此前直接 FileNotFoundError 把全量回归打红；
+        # 且 B 侧（评审方）工作树**本来就不该有**这份真值（双盲纪律）。
+        # 缺文件 → 显式跳过（跳过 = 未评测，不等于通过；GATE-8 口径一致）。
+        secret = os.path.join(ROOT, "data", "gold", "batch-d", "_secret",
+                              "trap_truth.jsonl")
+        if not os.path.exists(secret):
+            self.skipTest("陷阱真值不在本机（_secret/ 不入库）——未评测，"
+                          "在实现方/仲裁人机器上跑 scripts/third_criterion_check.py")
+        result = self.mod.check_trap_batch(secret)
         self.assertGreater(result["缺事实样本数"], 0)
         self.assertFalse(result["恒真"])
 

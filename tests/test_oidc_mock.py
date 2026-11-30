@@ -275,5 +275,38 @@ class MockIdpGuards(unittest.TestCase):
             idp.exchange_code(code)
 
 
+class MirrorAccountGuard(unittest.TestCase):
+    """评审 10.1 修正：OIDC **镜像账号行**的本地口令防护。
+
+    镜像行 password_hash=''、iterations=0。此前对这种行走本地口令认证会在
+    pbkdf2(iterations=0) 抛 ValueError——① 异常类型与「账号或口令错误」不同，
+    **泄露账号存在性**（破坏防枚举）；② 绕过失败计数与锁定；③ 无 auth_failed
+    留痕。修正后必须与口令错误走同一路径。
+    """
+
+    def test_镜像账号本地口令认证按口令错误处理(self):
+        from finguard.identity.models import CredentialsError, Principal
+        store = LocalIdentityProvider(":memory:")
+        principal = Principal(
+            account_id="FG-IDP-MIRROR", display_name="镜像账号（测试）",
+            role="内控合规审查岗", authority_level=2,
+            authorized_case_types=("corp_credit_review",))
+        store.open_session_for(principal, device_fingerprint="d1", ip="127.0.0.1")
+        with self.assertRaises(CredentialsError):
+            store.authenticate("FG-IDP-MIRROR", "any-password",
+                               device_fingerprint="d1", ip="127.0.0.1")
+        # 失败计数照常累加——锁定保护不被绕过
+        row = store._conn.execute(
+            "SELECT failed_attempts FROM accounts WHERE account_id=?",
+            ("FG-IDP-MIRROR",)).fetchone()
+        self.assertEqual(int(row["failed_attempts"]), 1)
+        # 留痕照常写（auth_events 表）
+        audit = store._conn.execute(
+            "SELECT COUNT(*) AS n FROM auth_events"
+            " WHERE account_id=? AND event='auth_failed'",
+            ("FG-IDP-MIRROR",)).fetchone()
+        self.assertEqual(int(audit["n"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -642,10 +642,31 @@ class SqliteEventLog:
         # 一次拿到「下一个 seq + 当前链头哈希」（切片 10.1）：
         # 两步分开调会在并发下拿到同一个 seq。
         seq, prev_hash = self._repo.reserve_seq()
-        digest = compute_hash(seq, case_id, kind, moment, body, prev_hash,
-                              key=self._chain_key)
-        return self._repo.append_event(case_id, kind, body, moment, prev_hash,
-                                       digest, seq, key=self._chain_key)
+        try:
+            try:
+                digest = compute_hash(seq, case_id, kind, moment, body, prev_hash,
+                                      key=self._chain_key)
+            except (TypeError, ValueError) as exc:
+                # 评审 10.1 修正：与内存版 EventLog 口径对齐——不可序列化
+                # payload 的 TypeError 不裸奔（此前只有 EventLog 包了
+                # EventLogError，落库路径的调用方拿不到统一失败口径）。
+                raise EventLogError("事件 payload 不可 JSON 序列化：%s" % exc)
+            return self._repo.append_event(case_id, kind, body, moment, prev_hash,
+                                           digest, seq, key=self._chain_key)
+        except BaseException:
+            # 评审 10.1 修正（postgres 形态）：reserve_seq 已开事务并持有
+            # chain_anchor 行锁。若中途失败（如 payload 不可序列化），必须显式
+            # 回滚——否则 ① 行锁被持有到该线程下一次写为止，其他写入者全被
+            # 阻塞；② 同线程复用该事务会把已分配的 seq 烧掉，链出现跳号。
+            # 回滚后 seq 分配一并撤销，不留跳号。SQLite 形态无此事务，
+            # abort_write 不存在时跳过即可。
+            abort = getattr(self._repo, "abort_write", None)
+            if abort is not None:
+                try:
+                    abort()
+                except Exception:
+                    pass
+            raise
 
     # ---------------- 读取 ----------------
     @_synchronized

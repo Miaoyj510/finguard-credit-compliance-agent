@@ -266,6 +266,33 @@ class TestTruthAgreementFalsifiable(unittest.TestCase):
     def setUp(self):
         self.mod = _load_script("compare_gold.py")
 
+    def test_陈旧陷阱期望按v14口径覆盖(self):
+        """评审 10.1（B1-009）：batch-d 的陷阱真值文件里，缺要素/矛盾件的
+        expected_rule_applicability 钉的是 v1.2 旧口径「同意」。§3.2 v1.3/v1.4
+        之下这两类件的 engaged 规则不能直接判定，正确标注是「不同意」——
+        判分必须按 kind 取 §10 v1.4 期望，**不采信文件里的陈旧钉值**。"""
+        case = {
+            "trap": {"kind": "缺要素件",
+                     "expected_fact_recognition": "缺漏",
+                     "expected_rule_applicability": "同意"},   # 陈旧钉值
+            "rules": [], "facts": [],
+        }
+        expected = self.mod.expected_labels_from_truth(case)
+        self.assertEqual(expected["fact_recognition_ok"], "缺漏")
+        self.assertEqual(expected["rule_applicability"], "不同意")
+        case["trap"] = {"kind": "双路矛盾件",
+                        "expected_fact_recognition": "错",
+                        "expected_rule_applicability": "同意"}  # 陈旧钉值
+        expected = self.mod.expected_labels_from_truth(case)
+        self.assertEqual(expected["fact_recognition_ok"], "错")
+        self.assertEqual(expected["rule_applicability"], "不同意")
+        # 错适用/版本歧义本就钉「不同意」，维持
+        case["trap"] = {"kind": "版本歧义件",
+                        "expected_fact_recognition": "对",
+                        "expected_rule_applicability": "不同意"}
+        expected = self.mod.expected_labels_from_truth(case)
+        self.assertEqual(expected["rule_applicability"], "不同意")
+
     def _truth(self, missing_field=False):
         facts = [{"field_path": "income.monthly_revenue", "value": 1},
                  {"field_path": "income.declared_revenue", "value": 2}]

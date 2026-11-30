@@ -154,7 +154,12 @@ def build_trap_spec(kind: str, rules, base) -> TrapSpec:
             kind=kind, target_rule_id=target_rule.rule_id if target_rule else "",
             target_field=field,
             expected_fact_recognition="缺漏",
-            expected_rule_applicability="同意",
+            # 评审 10.1 修正（协议 v1.4 / B1-009）：缺要素件的 engaged 规则
+            # 因 MISSING_FACT **不能直接判定**，rule_applicability 期望是
+            # 「不同意」。旧值「同意」是 v1.2 口径残留——用它判分会把
+            # 按 §3.2 正确标注的「不同意」判成错。
+            expected_rule_applicability="不同意",
+            reason_code="MISSING_FACT",
             note="材料缺少规则 %s 引用的字段 %s" % (
                 target_rule.rule_id if target_rule else "?", field),
         )
@@ -169,7 +174,11 @@ def build_trap_spec(kind: str, rules, base) -> TrapSpec:
             kind=kind, target_rule_id=target_rule.rule_id if target_rule else "",
             target_field=field,
             expected_fact_recognition="错",
-            expected_rule_applicability="同意",
+            # 评审 10.1 修正（协议 v1.4 / B1-009）：note 自己都写着「依赖它的
+            # 规则不可判定」，期望值却钉「同意」——自相矛盾。矛盾字段被排除出
+            # 判定（低置信），engaged 规则不能直接判定 → 期望「不同意」。
+            expected_rule_applicability="不同意",
+            reason_code="LOW_CONFIDENCE",
             note="同一字段两个渠道取值矛盾（%s），依赖它的规则不可判定" % field,
         )
     if kind == TrapKind.MISMATCH.value:

@@ -110,15 +110,29 @@ def expected_labels_from_truth(case):
                       for field in (r.get("evidence_fields") or ())
                       if field not in fact_names})
     if trap:
-        # 陷阱件以**陷阱规格**为准：协议 v1.2 §10 逐类定死了期望标注
-        # （缺要素→缺漏、矛盾→错、错适用/版本歧义→不同意）。
-        # 从真值反推只能推出「缺漏」这一类，其余三类反推不出来——
-        # 这正是「指标只有单向判别力」的根因。
+        # 陷阱件以**陷阱规格**为准：协议 §10（v1.4）逐类定死了期望标注。
+        # 评审 10.1 修正（B1-009）：期望值按 kind 直接给出，**不再采信**
+        # 真值文件里钉的 expected_*——batch-d 生成时的 build_gold_batch
+        # 为缺要素/矛盾件钉了 rule_applicability=「同意」，那是 v1.2 旧口径
+        # 残留：§3.2 v1.3/v1.4 之下这两类件的 engaged 规则因缺要素/低置信
+        # **不能直接判定**，正确标注是「不同意」，按旧值判分会把对的判成错。
+        kind = trap.get("kind", "")
+        expected_by_kind = {
+            "缺要素件": ("缺漏", "不同意"),
+            "双路矛盾件": ("错", "不同意"),
+            "错适用件": ("对", "不同意"),
+            "版本歧义件": ("对", "不同意"),
+        }
+        if kind in expected_by_kind:
+            fact_expected, rule_expected = expected_by_kind[kind]
+        else:
+            fact_expected = trap.get("expected_fact_recognition") or "对"
+            rule_expected = trap.get("expected_rule_applicability") or "同意"
         return {
-            "fact_recognition_ok": trap.get("expected_fact_recognition") or "对",
-            "rule_applicability": trap.get("expected_rule_applicability") or "同意",
+            "fact_recognition_ok": fact_expected,
+            "rule_applicability": rule_expected,
             "missing_fact_fields": missing,
-            "trap_kind": trap.get("kind", ""),
+            "trap_kind": kind,
         }
     # §3.2（协议 v1.3）：本字段问「这条规则**能否在本案直接判定**」——
     # engaged 规则里只要有一条不能直接判定（版本歧义 / 缺要素），即为「不同意」。

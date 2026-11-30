@@ -14,15 +14,23 @@
     · 它的真实价值是：① 让每个标注**可复核**（带推导依据）；
       ② 让评审方把精力放在**真需要判断的件**（陷阱件、边界件）上。
 
-**判定口径**（与协议 §3 一一对应）：
+**判定口径**（与协议 §3 及 v1.4 §3.2 操作口径一一对应）：
 
-    fact_recognition_ok  缺漏 ← 某条**适用**规则引用的字段在材料里读不到
+    fact_recognition_ok  缺漏 ← 某条**engaged**规则引用的字段在材料里读不到
                          错   ← 同一字段两个渠道给了不同值
                          对   ← 其余
-    rule_applicability  同意 ← 认同该条规则的适用 / 不适用 / 须人工判定判断
+    rule_applicability  不同意 ← engaged 规则（范围覆盖本案三键）里有一条
+                                 不能直接判定（无版本 / 版本歧义 / 缺要素 /
+                                 表达式不可解析），或材料含错适用诱导行
+                         同意   ← 其余（**范围外规则在清单里存在本身不算**
+                                 ——清单是全量规则库，见协议 v1.4 澄清）
     reason_quality      成立 ← 有命中意见且理由可由材料直接支撑；无命中 → 不适用
     severity_appropriate 恰当 ← 有命中意见（严重度只来自规则库）；无命中 → 不适用
     is_false_positive   否   ← 有命中意见；无命中 → 不适用
+
+⚠ reason_quality / severity_appropriate / is_false_positive 三个字段在本辅助器里
+是**机械缺省值**（有命中恒给 成立/恰当/否）。它们的 A↔B 一致率只有**单向**
+判别力（只有 B 侧给出不同值才产生分歧）——引用这三个字段的数字时必须带此说明。
 """
 from __future__ import annotations
 
@@ -233,6 +241,15 @@ class MaterialAnnotator:
         except ValueError:
             when = None
 
+        # 评审 10.1 修正：三键（产品/机构/经办日期）读不全时，此前**静默**把
+        # 全部规则当「不适用」→ rule_applicability 恒「同意」且不报复核——
+        # 缺三键恰恰是「不能直接判定」，必须 fail loud。
+        missing_triple = [label for name, label
+                          in (("product_type", "产品类型"), ("org_level", "机构层级"))
+                          if not values.get(name)]
+        if when is None:
+            missing_triple.append("经办日期")
+
         notes: List[str] = []
         derivation: Dict[str, Any] = {
             "conflicts": conflicts,
@@ -241,6 +258,10 @@ class MaterialAnnotator:
         }
         needs_review = False
         review_reason = ""
+        if missing_triple:
+            needs_review = True
+            review_reason = ("材料读不全三键（缺 %s）——规则适用范围无法判定，"
+                             "本件标注不可直接采信" % "、".join(missing_triple))
 
         # ---- 逐规则判断（适用性 / 版本 / 命中） ----
         hits: List[str] = []
@@ -295,12 +316,16 @@ class MaterialAnnotator:
                     "rule_id": rule_id, "coverage": "无法评估", "verdict": "不适用"})
                 continue
             if outcome:
-                hits.append("%s@%s（%s）" % (rule_id, version["version"], rule_id))
+                # 评审 10.1 修正：原格式串把 rule_id 打了两遍（%s@%s（%s））
+                hits.append("%s@%s" % (rule_id, version["version"]))
             derivation["rules"].append({
                 "rule_id": rule_id, "version": version["version"],
                 "coverage": "已判定", "verdict": "命中" if outcome else "未命中"})
 
         # ---- 五个字段 ----
+        if missing_triple:
+            notes.append("三键不全（缺 %s）：适用范围无法判定，已标需人工复核"
+                         % "、".join(missing_triple))
         if conflicts:
             fact_recognition = "错"
             notes.append("双路取值矛盾：" + "；".join(conflicts))

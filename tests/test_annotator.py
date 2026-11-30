@@ -118,13 +118,21 @@ class TestAnnotatorOutputs(unittest.TestCase):
                                    "impl-agent-batchd.jsonl")
         rows = [json.loads(line) for line in
                 io.open(labels_path, encoding="utf-8") if line.strip()]
-        trap_ids = set()
         secret = os.path.join(BATCH, "_secret", "trap_truth.jsonl")
-        if os.path.exists(secret):
-            for line in io.open(secret, encoding="utf-8"):
-                if line.strip():
-                    trap_ids.add(json.loads(line)["case_id"])
         self.assertEqual(len(rows), 192)
+        # 评审 10.1 修正：此前缺 _secret 时 trap_ids 为空集，交集断言**永真**
+        # ——「排除陷阱件」在没有真值的机器上根本没被检查（假绿）。
+        # 缺文件 → 显式跳过这条断言（跳过 = 未评测），其余结构断言照跑。
+        if not os.path.exists(secret):
+            for row in rows:
+                self.assertTrue(row["notes"])
+                self.assertIn("derivation", row)
+            raise unittest.SkipTest(
+                "陷阱真值不在本机（_secret/ 不入库）——「排除陷阱件」未评测")
+        trap_ids = set()
+        for line in io.open(secret, encoding="utf-8"):
+            if line.strip():
+                trap_ids.add(json.loads(line)["case_id"])
         self.assertFalse(trap_ids & {r["case_id"] for r in rows},
                          "陷阱件不得出现在 A 侧标注里")
         for row in rows:
@@ -143,6 +151,70 @@ class TestAnnotatorOutputs(unittest.TestCase):
              "--truth", os.path.join(BATCH, "truth.jsonl")],
             capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertIn("1.0（192 / 192）", proc.stdout)
+
+
+class TestReview101Fixes(unittest.TestCase):
+    """评审 10.1 修正的守护断言。"""
+
+    def setUp(self):
+        self.annotator = MaterialAnnotator()
+
+    def test_三键不全必须标复核而不是静默同意(self):
+        """材料读不出产品类型时，此前所有规则被静默归「不适用」→
+        rule_applicability 恒「同意」且不报复核。缺三键恰是「不能直接
+        判定」，必须 fail loud。"""
+        pack = {
+            "case_id": "X-TRIPLE-1",
+            "materials": [{
+                "material_id": "X-TRIPLE-1-M01", "kind": "申请要素表",
+                "title": "授信申请要素",
+                "text": "借款人：测试\n机构层级：总行\n经办日期：2026-01-01",
+            }],
+            "rules": [],
+        }
+        result = self.annotator.annotate(pack)
+        self.assertTrue(result.needs_review)
+        self.assertIn("产品类型", result.review_reason)
+        self.assertIn("三键不全", result.notes)
+
+    def test_缺陷阱清单时拒绝标注(self):
+        """label_gold 的陷阱排除依赖 _secret/trap_truth.jsonl；
+        缺文件时 trap_ids 静默为空 = 排除纪律悄悄失效。必须 fail-closed。"""
+        import importlib.util
+        import tempfile
+        path = os.path.join(ROOT, "scripts", "label_gold.py")
+        spec = importlib.util.spec_from_file_location("label_gold_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            with io.open(os.path.join(tmp, "materials.jsonl"), "w",
+                         encoding="utf-8") as fh:
+                fh.write(json.dumps(
+                    {"case_id": "X-1", "materials": [], "rules": []},
+                    ensure_ascii=False) + "\n")
+            out = os.path.join(tmp, "labels.jsonl")
+            rc = mod.main(["--batch", tmp, "--out", out])
+            self.assertEqual(rc, 2)
+            self.assertFalse(os.path.exists(out))
+
+    def test_任务包scale是旧枚举已披露(self):
+        """试点缺陷 4 只修了 LABEL_SCALES，任务包 scale 一直是旧枚举。
+        评审 10.1 **不就地修**（会打断存量批次逐字节重放链），改为披露：
+        包内 scale 缺「不适用」+ 代码注释指向 B1-009 + 规范 v1.4 声明
+        「以 GOLD_LABELING §3 为准」。本测试钉住这个披露状态——
+        下一次放量批次修正枚举时，此测试应随之改写。"""
+        from finguard.eval.synth import generate_cases
+        from finguard.rules.seeds import RULES as CREDIT_RULES
+        cases = generate_cases(CREDIT_RULES, count=1, seed=12345,
+                               case_prefix="FG-SCALE")
+        pack = cases[0].task_pack()
+        for field_name in ("reason_quality", "severity_appropriate",
+                           "is_false_positive"):
+            self.assertNotIn("不适用", pack["scale"][field_name])
+        # LABEL_SCALES（判分用的封闭枚举）必须有「不适用」——两边不一致是已知披露项
+        for field_name in ("reason_quality", "severity_appropriate",
+                           "is_false_positive"):
+            self.assertIn("不适用", LABEL_SCALES[field_name])
 
 
 if __name__ == "__main__":

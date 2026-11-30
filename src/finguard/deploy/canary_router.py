@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.client
 import json
 import os
@@ -196,7 +197,10 @@ def make_server(router: CanaryRouter, host: str = "127.0.0.1", port: int = 8790)
         def _authorized(self) -> bool:
             if not router.admin_token:
                 return False
-            return self.headers.get("X-Canary-Token", "") == router.admin_token
+            # 评审 10.1 加固：管理令牌走常量时间比较（`==` 有时序旁路；
+            # 身份层的令牌/口令比对均已用 compare_digest，这里不能例外）
+            return hmac.compare_digest(
+                self.headers.get("X-Canary-Token", ""), router.admin_token)
 
         def do_GET(self) -> None:      # noqa: N802
             if self.path.split("?")[0] == "/_canary/stats":
