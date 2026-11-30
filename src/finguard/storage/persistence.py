@@ -227,6 +227,12 @@ class Repository:
     违反约束时构造即报错，而不是静默竞态。
     """
 
+    #: 事件日志是否必须与仓库**共用一把锁**。
+    #: SQLite 形态**必须共用**（单连接 + 单写者，共用锁最省事也最安全）；
+    #: postgres 形态为 False——连接池 + 行锁已保证正确性，
+    #: 共用反而会把读路径串行化（切片 10.1 实测：共用锁下 50 并发只有 211 RPS）。
+    shared_event_lock = True
+
     def __init__(self, path: str = ":memory:") -> None:
         self.path = path
         self._registry_key = None
@@ -352,6 +358,17 @@ class Repository:
             "SELECT seq, hash, updated_at, proof FROM chain_anchor WHERE id = 1"
         ).fetchone()
         return dict(row) if row is not None else None
+
+    @_synchronized
+    def reserve_seq(self) -> Tuple[int, str]:
+        """原子地分配「下一个 seq」并返回「当前链头哈希」（切片 10.1）。
+
+        **写路径必须用这个方法**，不要自己 ``next_seq()`` + ``last_hash()``：
+        两步之间有窗口，并发下会拿到同一个 seq。
+        SQLite 形态是**单写者**，两步天然原子；postgres 形态用
+        ``UPDATE … RETURNING`` 一步到位（行锁持有到落库提交）。
+        """
+        return self.next_seq(), self.last_hash()
 
     @_synchronized
     def next_seq(self) -> int:
@@ -598,7 +615,14 @@ class SqliteEventLog:
         if lock is None:
             raise EventLogError(
                 "Repository 未暴露 _lock——SqliteEventLog 拒绝在无证锁的仓库上写入")
-        self._lock = lock
+        # 锁的归属由仓库自己声明（切片 10.1）：
+        #   · SQLite 形态：共用仓库的那把锁（单连接 + 单写者，必须串行）；
+        #   · postgres 形态：自己一把锁——连接池与行锁已保证正确性，
+        #     共用仓库的锁反而把读路径串行化（实测 50 并发 211 RPS 的根因）。
+        if getattr(repository, "shared_event_lock", True):
+            self._lock = lock
+        else:
+            self._lock = threading.RLock()
 
     # ---------------- 追加 ----------------
     @_synchronized
@@ -615,8 +639,9 @@ class SqliteEventLog:
             raise EventLogError("事件缺少 kind")
         body = dict(payload or {})
         moment = at or utc_now()
-        seq = self._repo.next_seq()
-        prev_hash = self._repo.last_hash()
+        # 一次拿到「下一个 seq + 当前链头哈希」（切片 10.1）：
+        # 两步分开调会在并发下拿到同一个 seq。
+        seq, prev_hash = self._repo.reserve_seq()
         digest = compute_hash(seq, case_id, kind, moment, body, prev_hash,
                               key=self._chain_key)
         return self._repo.append_event(case_id, kind, body, moment, prev_hash,

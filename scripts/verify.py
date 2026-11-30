@@ -165,6 +165,16 @@ SUITES: Dict[str, Dict] = {
         "desc": "存储后端契约（SQLite / postgres 同一套断言 · 生产形态）",
         "modules": ["tests.test_storage_contract"],
     },
+    "release": {
+        "slice": 10.1,
+        "desc": "生产形态落地包（压测 / 灰度路由 / 演练 / 判别力检查）",
+        "modules": ["tests.test_release_drills"],
+    },
+    "oidc": {
+        "slice": 10.1,
+        "desc": "OIDC 授权码流程（本地 mock IdP 端到端验证 · 机构真实 IdP 仍未接入）",
+        "modules": ["tests.test_oidc_mock"],
+    },
 }
 
 SLICE_TITLES = {
@@ -189,6 +199,7 @@ SLICE_TITLES = {
     9.6: "金标放量批次与陷阱件（协议 v1.2 §10）",
     9.7: "签核动作落库 / 第五层可查 / 标注辅助器 / 端到端演示",
     9.8: "存储后端契约（postgres 适配器）与界面接真数据",
+    10.1: "生产形态落地包（压测 / 灰度回滚 / 主备切换 / 判别力检查）",
 }
 
 GREEN = "\033[92m"

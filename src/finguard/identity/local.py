@@ -25,6 +25,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -133,6 +134,35 @@ def _parse(text: str) -> datetime:
         raise SessionExpiredError("会话时间戳不可解析：%r" % (text,))
 
 
+def _serialized(method):
+    """把方法体放进**实例锁**里（切片 10.1）。
+
+    **为什么必须加**：``LocalIdentityProvider`` 用**一条** sqlite 连接
+    （``check_same_thread=False``）服务**所有请求线程**。而代码里大量使用
+    ``with self._conn:``——那是「进入时 BEGIN、退出时 COMMIT」的写法。
+    两个线程同时进来，一个在事务里、另一个再 BEGIN，就抛
+    ``cannot start a transaction within a transaction``；
+    一个先 COMMIT、另一个再 COMMIT，就抛
+    ``cannot commit - no transaction is active``。
+
+    **这不是假想**：切片 10.1 的 50 并发压测把身份服务打崩过——
+    报错直接冒到请求处理线程，登录全挂。锁是**机制**，不是靠自觉：
+    所有碰库的入口都从这里过。
+
+    锁用 ``RLock``（可重入）——``authenticate`` 会调 ``_audit``，
+    ``consume_sign_token`` 会调 ``_consume_sign_token_inner``，
+    重入是**必须**的，不是可选的。
+    """
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    wrapper.__serialized__ = True
+    return wrapper
+
+
 class LocalIdentityProvider(IdentityProvider):
     """自建账号体系（候选 B）。"""
 
@@ -155,6 +185,7 @@ class LocalIdentityProvider(IdentityProvider):
         self.lock_minutes = lock_minutes
         self.session_minutes = session_minutes
         self.sign_token_seconds = sign_token_seconds
+        self._lock = threading.RLock()   # 见 _serialized：单连接 + 多线程
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
@@ -162,6 +193,7 @@ class LocalIdentityProvider(IdentityProvider):
         self._secret = secret or self._load_or_create_secret()
 
     # ---------------------------------------------------------------- 密钥
+    @_serialized
     def _load_or_create_secret(self) -> str:
         """服务端密钥：优先环境变量，否则**生成一次并落库**（重启不变）。"""
         env = os.environ.get("FINGUARD_IDENTITY_SECRET", "")
@@ -179,6 +211,7 @@ class LocalIdentityProvider(IdentityProvider):
         return secret
 
     # ---------------------------------------------------------------- 账号
+    @_serialized
     def create_account(
         self,
         account_id: str,
@@ -222,6 +255,7 @@ class LocalIdentityProvider(IdentityProvider):
                  password_hash, salt, PBKDF2_ITERATIONS,
                  1 if is_rule_author else 0, _iso(_now())))
 
+    @_serialized
     def set_status(self, account_id: str, status: str) -> None:
         """启用 / 停用账户（离职、调岗）。"""
         if status not in ("active", "disabled"):
@@ -236,6 +270,7 @@ class LocalIdentityProvider(IdentityProvider):
         return digest.hex()
 
     # ---------------------------------------------------------------- 认证
+    @_serialized
     def authenticate(
         self,
         account_id: str,
@@ -284,18 +319,9 @@ class LocalIdentityProvider(IdentityProvider):
                 "UPDATE accounts SET failed_attempts=0, locked_until=NULL WHERE account_id=?",
                 (account_id,))
         principal = self._principal_from_row(row, device_fingerprint, ip)
-        # token_id 是**凭证**（只进 HttpOnly Cookie）；session_id 是**标识**
-        # （可以出现在响应体与留痕里）。两者分开，响应体就不必暴露凭证。
-        token_id = secrets.token_hex(24)
-        session_id = secrets.token_hex(12)
+        token_id, session_id, expires = self._issue_session(
+            account_id, device_fingerprint, ip)
         issued = _now()
-        expires = issued + timedelta(minutes=self.session_minutes)
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO sessions(token_id, session_id, account_id, device_fingerprint, ip,"
-                " issued_at, expires_at, revoked) VALUES(?,?,?,?,?,?,?,0)",
-                (token_id, session_id, account_id, device_fingerprint, ip,
-                 _iso(issued), _iso(expires)))
         self._audit(account_id, "auth_ok", "登录成功", ip, device_fingerprint)
         principal = Principal(
             account_id=principal.account_id,
@@ -317,6 +343,67 @@ class LocalIdentityProvider(IdentityProvider):
             expires_at=_iso(expires),
             session_id=session_id,
         )
+
+    @_serialized
+    def _issue_session(self, account_id: str, device_fingerprint: str, ip: str):
+        """开一个会话，返回 (token_id, session_id, expires)。
+
+        token_id 是**凭证**（只进 HttpOnly Cookie）；session_id 是**标识**
+        （可以出现在响应体与留痕里）。两者分开，响应体就不必暴露凭证。
+
+        抽出来是为了让 **OIDC 接入复用同一套会话语义**（切片 10.1）：
+        IdP 负责证明「你是谁」，本模块负责「这次会话怎么管」——
+        两件事不该各写一套。
+        """
+        token_id = secrets.token_hex(24)
+        session_id = secrets.token_hex(12)
+        issued = _now()
+        expires = issued + timedelta(minutes=self.session_minutes)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO sessions(token_id, session_id, account_id, device_fingerprint, ip,"
+                " issued_at, expires_at, revoked) VALUES(?,?,?,?,?,?,?,0)",
+                (token_id, session_id, account_id, device_fingerprint, ip,
+                 _iso(issued), _iso(expires)))
+        return token_id, session_id, expires
+
+    @_serialized
+    def open_session_for(self, principal: Any, *, device_fingerprint: str = "",
+                         ip: str = "") -> Tuple[str, str, str]:
+        """**不经口令**开一个会话（给 OIDC 用：身份已由 IdP 证明）。
+
+        留痕照旧（``auth_ok``）——认证方式换了，审计不能缺。
+
+        **镜像账号行**：本地身份库还管着「这个账号是不是被停用了」——
+        签核令牌消费时要看这张表。OIDC 模式下账号来自 IdP，
+        本地没有对应行，于是先**镜像**一份（角色/层级/可签核类型以 IdP 的
+        claims 为准）。不镜像的话，OIDC 登录的人**连签核都做不了**——
+        这不是安全策略，是没接上。
+        """
+        account_id = getattr(principal, "account_id", "") or ""
+        if not account_id:
+            raise AuthError("principal 缺 account_id")
+        role = getattr(principal, "role", "") or ""
+        level = int(getattr(principal, "authority_level", 0) or 0)
+        case_types = tuple(getattr(principal, "authorized_case_types", ()) or ())
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO accounts (account_id, display_name, role,"
+                " authority_level, authorized_case_types, password_hash,"
+                " password_salt, iterations, status, failed_attempts,"
+                " locked_until, is_rule_author, created_at)"
+                " VALUES (?,?,?,?,?,'','',0,'active',0,NULL,0,?)"
+                " ON CONFLICT(account_id) DO UPDATE SET"
+                " display_name=excluded.display_name, role=excluded.role,"
+                " authority_level=excluded.authority_level,"
+                " authorized_case_types=excluded.authorized_case_types",
+                (account_id, getattr(principal, "display_name", account_id),
+                 role, level, json.dumps(list(case_types)), _iso(_now())))
+        token_id, session_id, expires = self._issue_session(
+            account_id, device_fingerprint, ip)
+        self._audit(account_id, "auth_ok", "登录成功（OIDC 授权码）",
+                    ip, device_fingerprint)
+        return token_id, session_id, _iso(expires)
 
     def _principal_from_row(
         self,
@@ -340,6 +427,7 @@ class LocalIdentityProvider(IdentityProvider):
         )
 
     # ---------------------------------------------------------------- 会话
+    @_serialized
     def verify_session(self, token: str) -> Principal:
         row = self._conn.execute(
             "SELECT * FROM sessions WHERE token_id=?", (token,)).fetchone()
@@ -368,6 +456,7 @@ class LocalIdentityProvider(IdentityProvider):
             authenticated_at=row["issued_at"],
         )
 
+    @_serialized
     def revoke_session(self, token: str) -> bool:
         """按**凭证**撤销（登出时由 HTTP 层拿着 Cookie 里的凭证调用）。"""
         with self._conn:
@@ -375,6 +464,7 @@ class LocalIdentityProvider(IdentityProvider):
                 "UPDATE sessions SET revoked=1 WHERE token_id=? AND revoked=0", (token,))
         return cur.rowcount > 0
 
+    @_serialized
     def revoke_session_by_id(self, session_id: str) -> bool:
         """按 **session_id** 撤销（对外标识，不含凭证）。
 
@@ -388,6 +478,7 @@ class LocalIdentityProvider(IdentityProvider):
         return cur.rowcount > 0
 
     # ---------------------------------------------------------------- 签核令牌
+    @_serialized
     def authorize_sign(
         self,
         principal: Principal,
@@ -437,6 +528,7 @@ class LocalIdentityProvider(IdentityProvider):
             expires_at=_iso(expires),
         )
 
+    @_serialized
     def consume_sign_token(
         self,
         token: str,
@@ -463,6 +555,7 @@ class LocalIdentityProvider(IdentityProvider):
                         "", device_fingerprint)
             raise
 
+    @_serialized
     def _consume_sign_token_inner(
         self,
         token: str,
@@ -519,6 +612,7 @@ class LocalIdentityProvider(IdentityProvider):
         )
 
     # ---------------------------------------------------------------- 留痕
+    @_serialized
     def _audit(self, account_id: str, event: str, detail: str,
                ip: str, device_fingerprint: str) -> None:
         record = {
@@ -538,10 +632,12 @@ class LocalIdentityProvider(IdentityProvider):
         if self.audit_sink is not None:
             self.audit_sink(record)
 
+    @_serialized
     def auth_events(self) -> Tuple[Dict[str, Any], ...]:
         rows = self._conn.execute(
             "SELECT * FROM auth_events ORDER BY seq").fetchall()
         return tuple({k: row[k] for k in row.keys()} for row in rows)
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()

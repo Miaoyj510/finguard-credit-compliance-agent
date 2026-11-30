@@ -593,7 +593,22 @@ def make_server(
         def log_message(self, fmt, *args):   # 静音默认访问日志
             return
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class _Server(ThreadingHTTPServer):
+        """监听队列放大（切片 10.1 压测实测发现）。
+
+        标准库默认 ``request_queue_size = 5``——**只有 5 个连接能在队列里等**。
+        并发一上来，客户端连接会被**直接拒掉**（Windows 上表现为
+        ``ConnectionResetError``，Linux 上是连接超时）：
+        压测实测 50 并发时出现「连接失败」，根因就是这个 backlog，
+        不是业务逻辑慢。
+
+        放大到 128 让「排队」变成「排队」而不是「被拒」。
+        注意这只解决**接入层**的丢弃；服务端每请求一个线程，
+        真要 50—100 并发跑满仍建议上多进程 / 多实例（PRD 7.6.3 的 api 档位）。
+        """
+        request_queue_size = 128
+
+    server = _Server((host, port), Handler)
     # 优雅停机要真等在途请求（评审 9.0 修正）：默认 daemon_threads=True 时
     # server_close 不 join 工作线程——SIGTERM 时在途响应被当场掐断。
     server.daemon_threads = False

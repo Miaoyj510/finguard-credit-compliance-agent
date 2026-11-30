@@ -61,6 +61,36 @@ python scripts/run_eval.py                    # ★ 评测跑批：指标表 + G
 python scripts/run_eval.py --strict           # 一票否决 Gate 未全通过时退出码 1（CI 用）
 ```
 
+### 4.1 生产形态与演示脚本（切片 9.8 / 10.1）
+
+```bash
+python scripts/demo_all.py                    # ★ 答辩一条命令：造数据→回归→端到端→评测→GATE-8→压测
+python scripts/demo_sign_flow.py              # 端到端一件业务件（规则→判定→意见→签核→落库→回放→API）
+python scripts/demo_sign_flow.py --db postgresql://finguard:finguard@127.0.0.1:55432/finguard
+
+python scripts/ui_check.py                    # 界面取数链路真 HTTP 验证（14 项）
+python scripts/pg_check.py                    # postgres 生产形态存储验证（契约 38/38）
+python scripts/load_test.py --concurrency 50  # 并发压测：P95 / 错误率 / 容量与成本模型
+python scripts/load_test_summary.py           # 多轮压测横向汇总表
+python scripts/release_drill.py               # staging 幂等部署 + 灰度四档 + 回滚 + 告警触发
+python scripts/dr_drill.py                    # 主备切换 + RTO/RPO 演练
+python scripts/third_criterion_check.py       # 第三判据（缺事实降级）判别力检查
+```
+
+**postgres 形态**（可选依赖 `psycopg`；没装时其余功能照常）：
+
+```bash
+docker compose -f docker-compose.pg.yml up -d     # 起 postgres:16-alpine
+FINGUARD_DB_PATH=postgresql://finguard:finguard@127.0.0.1:55432/finguard \
+    python -m finguard.api                        # 换库只改这一个环境变量
+```
+
+**OIDC 协议路径**（dev/staging 专用；机构真实 IdP 仍未接入）：
+
+```bash
+python -m finguard.identity.mock_idp --port 8899   # 本地 mock IdP（prod 环境拒起）
+```
+
 退出码：`0` 全部通过 / `1` 有失败 / `2` 参数或环境错误。
 
 **约定**：每新增一项能力，必须同时新增对应断言。**没有断言的能力不会出现在验证结果里**——这是本项目唯一的进度真值来源。
@@ -127,9 +157,20 @@ python scripts/run_eval.py --strict           # 一票否决 Gate 未全通过�
 | 7.2 | RAG 文档侧：分库、双粒度切片、检索引用与权限模型 | ✅ 已通过评审（38 项断言全绿） |
 | 7.5 | 界面设计系统、登录页与业务界面原型 | ✅ 已通过评审（63 项断言全绿，合计 566 项） |
 | 8.0 | 金标标注：生成器 + 双盲比对 + B 线 30 件技术金标 | ✅ 已实现，待评审（17 项断言全绿，合计 632 项） |
-| 8.1 | 评测框架与 Gate 判定 | ✅ 已实现，待评审（29 项断言全绿，eval 套件 46，全量 661）|
-| 9.0 | 持久化落库与只读 API | ✅ 已实现，待评审（17 项断言全绿，合计 615 项） |
-| 9.1 | 部署与生产就绪（postgres / 鉴权 / 界面接真数据 / 生成器接校准） | ⬜ 未开始 |
+| 8.1 | 评测框架与 Gate 判定 | ✅ 已实现（eval 套件 46） |
+| 9.0 | 持久化落库与只读 API | ✅ 已通过评审 |
+| 9.1 | 部署形态与部署脚本（本地演示形态） | ✅ 已通过评审 |
+| 9.2 | 模型网关与云端接入（MiniMax 实机接通） | ✅ 已通过评审 |
+| 9.3 / 9.3-b | 身份与鉴权（会话 / 一次性签核令牌 / 接进 API 与登录页） | ✅ 已通过评审 |
+| 9.4 | GATE-8 上线前提清单 + 检查器 + Runbook | ✅ 已通过评审 |
+| 9.5 | 链密钥与 revision 列（改写留痕） | ✅ 已通过评审 |
+| 9.6 | 金标放量批次与陷阱件（协议 v1.2 §10） | ✅ 已通过评审（FG-D 已按 seed 20261601 重出） |
+| 9.7 | 签核动作落库 + 第五层可查 + 标注辅助器 + 端到端演示 | ✅ 已实现，待评审 |
+| 9.8 | postgres 生产形态存储（同一套契约跑两个后端）+ 界面接真数据 | ✅ 已实现，待评审 |
+| 10.1 | 生产形态落地包（压测 / 灰度回滚 / 主备切换 / OIDC 协议验证 / 判别力检查） | ✅ 已实现，待评审 |
+
+**当前全量**：**985 / 989 通过（4 项跳过）** —— `python scripts/verify.py`。
+**GATE-8**：达标 10 / 未达标 0 / **未评测 10**（未评测 ≠ 达标）。
 
 ## 8. 术语与 PRD 对应
 

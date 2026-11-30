@@ -424,3 +424,98 @@ class TestOidcSkeleton(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestIdentityConcurrency(unittest.TestCase):
+    """**并发**身份操作（切片 10.1 压测实测打崩过，修完后锁死）。
+
+    背景：切片 10.1 的 50 并发压测里，身份服务抛出
+    ``sqlite3.OperationalError: cannot start a transaction within a transaction``
+    与 ``cannot commit - no transaction is active``——
+    ``LocalIdentityProvider`` 用**一条** sqlite 连接服务所有请求线程，
+    而代码里大量 ``with self._conn:``（进入 BEGIN、退出 COMMIT）。
+    两个线程同时进来，事务状态互相踩。
+
+    这条断言就是为了**把那次崩溃钉住**：改回去就会红。
+    """
+
+    def setUp(self):
+        self.provider = LocalIdentityProvider(":memory:")
+        self.provider.create_account(
+            "FG-U2", "Demo-GATEA-2026", display_name="合规员甲",
+            role="内控合规审查岗", authorized_case_types=("corp_credit_review",))
+
+    def tearDown(self):
+        self.provider.close()
+
+    def test_并发登录不踩事务状态(self):
+        """16 个线程同时登录——不许出现事务状态错误，也不许有失败。"""
+        import threading
+        errors = []
+        ok = []
+
+        def work() -> None:
+            try:
+                result = self.provider.authenticate(
+                    "FG-U2", "Demo-GATEA-2026",
+                    device_fingerprint="dev-demo", ip="127.0.0.1")
+                ok.append(result.principal.account_id)
+            except Exception as exc:      # noqa: BLE001
+                errors.append("%s: %s" % (type(exc).__name__, exc))
+
+        threads = [threading.Thread(target=work) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [], "并发登录抛错：%s" % errors[:3])
+        self.assertEqual(len(ok), 16)
+
+    def test_并发登录的审计事件一条不少(self):
+        """并发下审计留痕**不能少**——丢一条就是「登录了但查不到」。"""
+        import threading
+        errors = []
+
+        def work() -> None:
+            try:
+                self.provider.authenticate(
+                    "FG-U2", "Demo-GATEA-2026",
+                    device_fingerprint="dev-demo", ip="127.0.0.1")
+            except Exception as exc:      # noqa: BLE001
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=work) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        events = self.provider.auth_events()
+        oks = [e for e in events if e.get("event") == "auth_ok"]
+        self.assertEqual(len(oks), 12, "审计事件少了——并发下留痕被吞")
+
+    def test_并发失败计数不丢(self):
+        """失败计数的「读-改-写」也必须在锁里，否则锁定阈值会被绕过。"""
+        import threading
+        errors = []
+
+        def work() -> None:
+            try:
+                self.provider.authenticate(
+                    "FG-U2", "WRONG-PASSWORD",
+                    device_fingerprint="dev-demo", ip="127.0.0.1")
+            except Exception:
+                pass
+            except Exception as exc:      # noqa: BLE001
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=work) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        # 5 次失败必须全部记账（阈值 5 → 应当被锁）
+        events = self.provider.auth_events()
+        fails = [e for e in events if e.get("event") == "auth_failed"]
+        self.assertGreaterEqual(len(fails), 5,
+                                "失败计数被并发吞掉——锁定阈值会被绕过")

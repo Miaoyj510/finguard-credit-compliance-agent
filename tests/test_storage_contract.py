@@ -215,6 +215,68 @@ class StorageContractMixin:
         self.assertEqual(len(opinions), 1)
         self.assertEqual(int(opinions[0]["revision"]), 1)
 
+    # ---------------- 并发写 ----------------
+    def test_并发追加事件链不乱(self):
+        """**多线程同时追加**（切片 10.1）——链必须仍然连续、仍能整链校验。
+
+        为什么这条在契约里：postgres 形态主打「多进程可同时写」，
+        SQLite 形态是单写者。**同一个断言跑两个后端**意味着：
+        换库之后「同时写会不会把链写歪」这件事有了可复算的答案，
+        而不是一句「数据库会处理好的」。
+        """
+        import threading
+        self.repo.save_case(
+            "FG-C-500", case_type="corp_credit_review", product_type="小微经营贷",
+            org_level="总行", business_date="2026-03-01", stage="S1", payload={})
+        log = SqliteEventLog(self.repo)
+        errors = []
+        workers = 8
+        per_worker = 6
+
+        def work(idx: int) -> None:
+            try:
+                for i in range(per_worker):
+                    log.append("FG-C-500", "stage_transition",
+                               {"w": idx, "i": i})
+            except Exception as exc:      # noqa: BLE001
+                errors.append("%s: %s" % (type(exc).__name__, exc))
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [], "并发追加抛错：%s" % errors[:3])
+        events = log.events()
+        self.assertEqual(len(events), workers * per_worker)
+        # seq 必须**连续且无重复**
+        seqs = [e.seq for e in events]
+        self.assertEqual(seqs, list(range(1, len(events) + 1)),
+                         "seq 不连续或重复——并发写把链写歪了")
+        # 整链校验必须通过
+        self.assertTrue(log.verify().ok, "并发追加后链校验失败")
+
+    def test_并发追加后锚点与链尾一致(self):
+        import threading
+        self.repo.save_case(
+            "FG-C-501", case_type="corp_credit_review", product_type="小微经营贷",
+            org_level="总行", business_date="2026-03-01", stage="S1", payload={})
+        log = SqliteEventLog(self.repo)
+
+        def work(i: int) -> None:
+            log.append("FG-C-501", "x", {"i": i})
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        anchor = self.repo.load_anchor()
+        events = log.events()
+        self.assertIsNotNone(anchor)
+        self.assertEqual(int(anchor["seq"]), events[-1].seq)
+        self.assertEqual(anchor["hash"], events[-1].hash)
+
     # ---------------- 接口契约 ----------------
     def test_仓库暴露锁(self):
         self.assertTrue(hasattr(self.repo, "_lock"))

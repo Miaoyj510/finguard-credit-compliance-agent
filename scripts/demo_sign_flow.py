@@ -36,6 +36,7 @@ from finguard.rules.engine import RuleEngine                     # noqa: E402
 from finguard.rules.registry import RuleStore                    # noqa: E402
 from finguard.rules.seeds import RULES as CREDIT_RULES           # noqa: E402
 from finguard.services.case_dossier import persist_case           # noqa: E402
+from finguard.storage.factory import open_repository  # noqa: E402
 from finguard.storage.persistence import Repository, SqliteEventLog  # noqa: E402
 
 CASE_ID = "FG-DEMO-2026-000001"
@@ -63,7 +64,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="端到端签核演示")
     parser.add_argument("--json", action="store_true", help="额外打印落库摘要")
     parser.add_argument("--db", default=os.path.join(ROOT, "data", "finguard.db"),
-                        help="落库路径（文件库——界面与只读 API 才能读到）")
+                        help="落库目标：SQLite 路径（界面与只读 API 才能读到）"
+                             "或 postgres DSN（postgresql://…）")
     args = parser.parse_args(argv)
 
     print("=" * 74)
@@ -137,7 +139,9 @@ def main(argv=None) -> int:
     print("    身份经服务端校验：%s" % gate.signed_with_identity_token)
 
     # 5) 落库：案件 + L4 + L5（切片 6 / 9.0 / 本切片）
-    repository = Repository(args.db)
+    # 落库目标既可是 SQLite 路径，也可是 postgres DSN（切片 9.8 / 10.1）：
+    # 换库只改这一处，其余流程一字不改。
+    repository = open_repository(args.db)
     event_log = SqliteEventLog(repository)
     # 案件行先落：事件表对案件表有外键（库级约束），顺序反了写不进去
     repository.save_case(
@@ -180,7 +184,7 @@ def main(argv=None) -> int:
     if args.json:
         print("\n【落库摘要】%s" % json.dumps(summary, ensure_ascii=False))
     print("\n" + "=" * 74)
-    print("落库路径：%s" % args.db)
+    print("落库目标：%s" % args.db)
     print("用本地 API 看界面：")
     print("  FINGUARD_IDENTITY_DB=data/identity.db")
     print("  FINGUARD_DB_PATH=%s" % args.db)

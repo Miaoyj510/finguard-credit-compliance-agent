@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""postgres 适配器（切片 9.8 · 生产形态存储）。
+"""postgres 适配器（切片 9.8 · 生产形态存储；切片 10.1 重构为连接池）。
 
 **为什么现在做**：切片 9.0 的 ``Repository`` 是 SQLite 形态（标准库自带、
 零安装），适合本机 16GB / 无 GPU 的演示环境；但 PRD 第 9 章与 GATE-8 都要求
@@ -19,23 +19,45 @@
    后端行为漂移会被测试挡住，而不是靠人肉评审发现。
 3. **链头证明共用同一份计算**（``persistence.anchor_proof``），
    避免「两个后端算出两种 proof」这种最难查的偏差。
-4. **并发写入有真实串行化点**：会话级 advisory lock 把
-   「取 seq → 算 prev_hash → 落库」这三步圈成一个临界区；
-   落库时再用链头锚点 ``FOR UPDATE`` + 一致性校验做二次保险。
-   进程崩溃时 advisory lock 随连接断开由 postgres 自动释放。
+
+**切片 10.1 的实测驱动重构（本文件被改写的全部理由）**
+
+第一版适配器是「**一条连接 + 一把全局锁**」。切片 10.1 的压测把代价量化了：
+
+    并发 50 · SQLite 形态   1 702 RPS · 错误率 0.0029% · P95 67.9 ms
+    并发 50 · postgres 形态    211 RPS · 错误率 12.2%    · P95 427 ms
+
+差距不是「postgres 慢」，而是**架构把并发掐死了**：所有线程抢同一把 RLock、
+共用同一条连接、每次读还多一次 rollback。**这就是「50—100 并发」这类
+承诺必须实测的原因**——不测就只能写出来，不能验证。
+
+本版改成：
+
+    · **连接池**（默认 16 条，``FINGUARD_PG_POOL_SIZE`` 可调）——
+      读路径 checkout/checkin，真正并行；
+    · **不再有全局锁包住整个操作**——并发交给池与数据库的行锁；
+      ``_lock`` 属性仍在（``SqliteEventLog`` 要求它存在），只用于池的簿记；
+    · **链位分配原子化**：``reserve_seq()`` 用
+      ``UPDATE chain_anchor SET seq = seq + 1 … RETURNING seq, hash``
+      一步拿到「下一个 seq + 当前链头哈希」，
+      **行锁一直持有到事件落库提交**——并发写天然串行，且不需要 advisory lock；
+    · 写路径**一次 checkout、一次事务**，跨 ``reserve_seq`` → ``append_event``
+      保持在**同一条连接**上（否则事务断了，链位就会跳号）。
 
 **依赖**：``psycopg``（psycopg 3）是**可选依赖**——没装时本模块导入成功但
 构造 ``PostgresRepository`` 报「缺依赖」，集成测试标记为跳过（不假装通过）。
 """
 from __future__ import annotations
 
-import json
+import os
+import queue
 import threading
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from ..storage.dossier import Dossier, DossierLayer, LayerSnapshot
 from ..storage.event_log import GENESIS_HASH, Event
-from ..storage.persistence import _synchronized, anchor_proof, utc_now
+from ..storage.persistence import anchor_proof, utc_now
 
 __all__ = [
     "PostgresRepository",
@@ -45,9 +67,12 @@ __all__ = [
 ]
 
 
-#: 会话级 advisory lock 的键。用途：把「取 seq → 算 prev_hash → 落库」
-#: 圈成临界区，避免两个写进程拿到同一个 seq。
-ADVISORY_LOCK_KEY = 7_146_821_337
+#: 连接池默认大小。postgres 默认 max_connections=100，池开到 100 会把库打满；
+#: 16 条对本项目的只读 API 足够，**并发放大靠多进程/多实例**（PRD 7.6.3）。
+DEFAULT_POOL_SIZE = 16
+
+#: 环境变量：连接池大小
+POOL_SIZE_ENV = "FINGUARD_PG_POOL_SIZE"
 
 
 class PostgresError(RuntimeError):
@@ -61,6 +86,17 @@ def psycopg_available() -> bool:
     except Exception:
         return False
     return True
+
+
+def _pool_size_from_env() -> int:
+    raw = os.environ.get(POOL_SIZE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_POOL_SIZE
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_POOL_SIZE
+    return value if value > 0 else DEFAULT_POOL_SIZE
 
 
 #: postgres DDL。语义与 SQLite 形态的 ``SCHEMA`` **逐条对应**：
@@ -174,21 +210,27 @@ FOR EACH ROW EXECUTE FUNCTION fg_reject_mutation();
 class PostgresRepository:
     """postgres 形态的仓库——与 ``Repository`` **同接口**。
 
-    与 SQLite 形态的差别只有三处（其余行为逐条对齐）：
+    与 SQLite 形态的差别只有四处（其余行为逐条对齐）：
 
         1. **多进程可同时写**（SQLite 形态是单写者约束）；
         2. 落库前的 DDL 与迁移走 postgres 方言；
-        3. ``close()`` 不做 WAL checkpoint（postgres 没有 WAL 边文件）。
+        3. **连接池 + 无全局锁**（读路径真并行，见文件头「切片 10.1 实测驱动重构」）；
+        4. ``close()`` 不做 WAL checkpoint（postgres 没有 WAL 边文件）。
 
     **接口对齐是硬要求**：``SqliteEventLog`` 要求仓库暴露 ``_lock``，
     ``ApiApp`` 要求 ``save_case/load_case/list_cases/...`` 一应俱全——
     少一个方法，切片 6 的回放与切片 9.0 的 API 就会在生产形态下炸。
     """
 
-    #: 供上层判别后端（``type(repo).__name__`` 之外的显式标记）
+    #: 供上层判别后端
     backend = "postgres"
 
-    def __init__(self, dsn: str) -> None:
+    #: 事件日志是否必须与仓库**共用一把锁**。
+    #: SQLite 形态必须共用（单连接 + 单写者）；postgres 形态**不需要**——
+    #: 池与行锁已经保证了正确性，共用反而会把读路径串行化。
+    shared_event_lock = False
+
+    def __init__(self, dsn: str, *, pool_size: Optional[int] = None) -> None:
         if not psycopg_available():
             raise PostgresError(
                 "缺可选依赖 psycopg（psycopg 3）——postgres 形态无法启动；"
@@ -200,15 +242,22 @@ class PostgresRepository:
             raise PostgresError("psycopg 导入失败：%s" % exc)
         self.dsn = dsn
         self.path = dsn
-        self._lock = threading.RLock()
-        self._pg_lock_held = False
+        self._lock = threading.RLock()          # 池的簿记 + 兼容性要求存在
+        self._pool_size = pool_size or _pool_size_from_env()
+        self._idle: "queue.LifoQueue" = queue.LifoQueue(maxsize=self._pool_size)
+        self._pool_lock = threading.Lock()
+        self._created = 0
+        self._local = threading.local()          # 写路径的连接亲和性
         self._closed = False
+        self._psycopg = psycopg
+        self._dict_row = dict_row
         try:
-            self._conn = psycopg.connect(dsn, autocommit=False)
+            # **专用连接**：只用于 DDL / 迁移 / 运维直查（契约测试的篡改也走它）。
+            # 不进池——DDL 会拿 ACCESS EXCLUSIVE 锁，混进池里会挡住正在读的行。
+            self._conn = psycopg.connect(dsn, autocommit=True)
             self._conn.row_factory = dict_row
             with self._conn.cursor() as cur:
                 cur.execute(POSTGRES_SCHEMA)
-            self._conn.commit()
             self._migrate()
         except Exception:
             try:
@@ -217,56 +266,108 @@ class PostgresRepository:
                 pass
             raise
 
-    # ---------------- 内部工具 ----------------
-    def _rows(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
-        with self._conn.cursor() as cur:
-            cur.execute(sql, tuple(params))
-            out = [dict(r) for r in cur.fetchall()]
-        self._conn.rollback()      # 读事务立刻结束，连接保持空闲
-        return out
+    # ---------------- 连接池 ----------------
+    def _new_conn(self):
+        conn = self._psycopg.connect(self.dsn, autocommit=True)
+        conn.row_factory = self._dict_row
+        return conn
 
-    def _one(self, sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
-        rows = self._rows(sql, params)
-        return rows[0] if rows else None
+    def _checkout(self):
+        """取一条连接：先拿空闲的；没有就新建（受池大小上限约束）；再没有就等。"""
+        try:
+            return self._idle.get_nowait()
+        except queue.Empty:
+            pass
+        with self._pool_lock:
+            create = self._created < self._pool_size
+            if create:
+                self._created += 1
+        if create:
+            try:
+                return self._new_conn()
+            except Exception:
+                with self._pool_lock:
+                    self._created -= 1
+                raise
+        try:
+            return self._idle.get(timeout=30)
+        except queue.Empty:
+            raise PostgresError(
+                "连接池耗尽（pool_size=%d，等待 30s 仍无空闲连接）" % self._pool_size)
 
-    def _write(self, sql: str, params: Sequence[Any] = ()) -> None:
-        with self._conn.cursor() as cur:
-            cur.execute(sql, tuple(params))
-        self._conn.commit()
-
-    def _acquire_write_lock(self) -> None:
-        """会话级 advisory lock——把「取 seq → 落库」圈成临界区。"""
-        if self._pg_lock_held:
-            return
-        with self._conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_lock(%s)", (ADVISORY_LOCK_KEY,))
-        self._conn.commit()
-        self._pg_lock_held = True
-
-    def _release_write_lock(self) -> None:
-        if not self._pg_lock_held:
+    def _checkin(self, conn) -> None:
+        """归还连接：**带着未结束事务的一律先回滚**，否则会把脏事务带给下一个使用者。"""
+        try:
+            status = conn.info.transaction_status
+            idle = self._psycopg.pq.TransactionStatus.IDLE
+            if status != idle:
+                conn.rollback()
+        except Exception:
+            self._discard(conn)
             return
         try:
-            # 先 rollback：上一条语句若失败，事务处于 aborted 状态，
-            # 此时任何语句都报 "current transaction is aborted"——
-            # 不清掉就 unlock 不了，advisory lock 会一直挂着挡住别的写进程。
-            try:
-                self._conn.rollback()
-            except Exception:
-                pass
-            with self._conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_KEY,))
-            self._conn.commit()
+            self._idle.put_nowait(conn)
+        except queue.Full:
+            self._discard(conn)
+
+    def _discard(self, conn) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        with self._pool_lock:
+            if self._created > 0:
+                self._created -= 1
+
+    @contextmanager
+    def _borrow(self) -> Iterator[Any]:
+        """借一条连接做只读操作（自动归还）。"""
+        conn = self._checkout()
+        try:
+            yield conn
+        finally:
+            self._checkin(conn)
+
+    # ---------------- 写路径（连接亲和 + 单事务） ----------------
+    def _acquire_write(self):
+        """checkout 一条连接并**开启事务**，持有到 ``append_event`` 提交。
+
+        为什么必须持有：**链位分配与事件落库必须在同一个事务里**——
+        跨连接跨事务，链就会跳号（``reserve_seq`` 分配的号没落地，
+        下一次分配就跳过去了）。
+        """
+        conn = getattr(self._local, "write_conn", None)
+        if conn is not None:
+            return conn
+        conn = self._checkout()
+        try:
+            conn.execute("BEGIN")
+        except Exception:
+            self._checkin(conn)
+            raise
+        self._local.write_conn = conn
+        return conn
+
+    def _release_write(self, commit: bool = True) -> None:
+        conn = getattr(self._local, "write_conn", None)
+        if conn is None:
+            return
+        self._local.write_conn = None
+        try:
+            if commit:
+                conn.execute("COMMIT")
+            else:
+                conn.rollback()
         except Exception:
             try:
-                self._conn.rollback()
+                conn.rollback()
             except Exception:
                 pass
-        finally:
-            self._pg_lock_held = False
+            self._discard(conn)
+            return
+        self._checkin(conn)
 
     # ---------------- 案件 ----------------
-    @_synchronized
     def save_case(
         self,
         case_id: str,
@@ -279,55 +380,85 @@ class PostgresRepository:
         payload: Optional[Mapping[str, Any]] = None,
     ) -> None:
         now = utc_now()
-        body = json.dumps(dict(payload or {}), ensure_ascii=False, sort_keys=True)
-        self._write(
-            "INSERT INTO cases (case_id, case_type, product_type, org_level,"
-            " business_date, stage, payload, created_at, updated_at)"
-            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-            " ON CONFLICT (case_id) DO UPDATE SET"
-            " case_type=excluded.case_type, product_type=excluded.product_type,"
-            " org_level=excluded.org_level, business_date=excluded.business_date,"
-            " stage=excluded.stage, payload=excluded.payload,"
-            " updated_at=excluded.updated_at",
-            (case_id, case_type, product_type, org_level, business_date,
-             stage, body, now, now),
-        )
+        body = _json(dict(payload or {}))
+        with self._borrow() as conn:
+            conn.execute(
+                "INSERT INTO cases (case_id, case_type, product_type, org_level,"
+                " business_date, stage, payload, created_at, updated_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (case_id) DO UPDATE SET"
+                " case_type=excluded.case_type, product_type=excluded.product_type,"
+                " org_level=excluded.org_level, business_date=excluded.business_date,"
+                " stage=excluded.stage, payload=excluded.payload,"
+                " updated_at=excluded.updated_at",
+                (case_id, case_type, product_type, org_level, business_date,
+                 stage, body, now, now),
+            )
 
-    @_synchronized
     def load_case(self, case_id: str) -> Optional[Dict[str, Any]]:
-        row = self._one("SELECT * FROM cases WHERE case_id = %s", (case_id,))
+        with self._borrow() as conn:
+            row = conn.execute(
+                "SELECT * FROM cases WHERE case_id = %s", (case_id,)).fetchone()
         if row is None:
             return None
-        row["payload"] = json.loads(row["payload"])
-        return row
+        data = dict(row)
+        data["payload"] = _loads(data["payload"])
+        return data
 
-    @_synchronized
     def list_cases(self) -> Tuple[Dict[str, Any], ...]:
-        rows = self._rows(
-            "SELECT * FROM cases ORDER BY business_date DESC, case_id")
-        return tuple(rows)
+        with self._borrow() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cases ORDER BY business_date DESC, case_id"
+            ).fetchall()
+        return tuple(dict(r) for r in rows)
 
-    @_synchronized
     def update_stage(self, case_id: str, stage: str) -> None:
-        self._write(
-            "UPDATE cases SET stage = %s, updated_at = %s WHERE case_id = %s",
-            (stage, utc_now(), case_id),
-        )
+        with self._borrow() as conn:
+            conn.execute(
+                "UPDATE cases SET stage = %s, updated_at = %s WHERE case_id = %s",
+                (stage, utc_now(), case_id),
+            )
 
-    # ---------------- 事件 ----------------
-    @_synchronized
+    # ---------------- 事件与哈希链 ----------------
+    def reserve_seq(self) -> Tuple[int, str]:
+        """原子地分配「下一个 seq」并返回「当前链头哈希」。
+
+        **一步到位**（切片 10.1）：``UPDATE … RETURNING`` 在同一条语句里
+        拿到新 seq 与旧哈希，**行锁一直持有到事件落库提交**——
+        并发写天然串行，不需要 advisory lock，也不需要「先查再写」的两步窗口。
+        """
+        conn = self._acquire_write()
+        row = conn.execute(
+            "UPDATE chain_anchor SET seq = seq + 1 WHERE id = 1"
+            " RETURNING seq, hash").fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO chain_anchor (id, seq, hash, updated_at, proof)"
+                " VALUES (1, 0, %s, %s, '') ON CONFLICT (id) DO NOTHING",
+                (GENESIS_HASH, utc_now()))
+            row = conn.execute(
+                "UPDATE chain_anchor SET seq = seq + 1 WHERE id = 1"
+                " RETURNING seq, hash").fetchone()
+        if row is None:                       # pragma: no cover - 理论不可达
+            self._release_write(commit=False)
+            raise PostgresError("链头锚点行无法建立——事件无法落库")
+        return int(row["seq"]), row["hash"]
+
     def next_seq(self) -> int:
-        """下一个事件序号。**先取写锁**——与随后的 append_event 组成临界区。"""
-        self._acquire_write_lock()
-        row = self._one("SELECT MAX(seq) AS m FROM events")
+        """下一个事件序号（**只读预览**，不占号）。
+
+        写路径请用 ``reserve_seq()``——本方法不保证并发下的唯一性。
+        """
+        with self._borrow() as conn:
+            row = conn.execute("SELECT MAX(seq) AS m FROM events").fetchone()
         return 1 if row is None or row["m"] is None else int(row["m"]) + 1
 
-    @_synchronized
     def last_hash(self) -> str:
-        row = self._one("SELECT hash FROM events ORDER BY seq DESC LIMIT 1")
+        with self._borrow() as conn:
+            row = conn.execute(
+                "SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         return GENESIS_HASH if row is None else row["hash"]
 
-    @_synchronized
     def append_event(
         self,
         case_id: str,
@@ -339,137 +470,136 @@ class PostgresRepository:
         seq: int,
         key: str = "",
     ) -> Event:
-        body = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+        body = _json(dict(payload))
         proof = anchor_proof(key, seq, digest)
+        conn = self._acquire_write()
         try:
-            with self._conn.cursor() as cur:
-                # 链头锚点先落一行再 FOR UPDATE 锁住——首次写入也要有串行化点。
-                cur.execute(
-                    "INSERT INTO chain_anchor (id, seq, hash, updated_at, proof)"
-                    " VALUES (1, 0, %s, %s, '')"
-                    " ON CONFLICT (id) DO NOTHING",
-                    (GENESIS_HASH, at),
-                )
-                cur.execute(
-                    "SELECT seq, hash FROM chain_anchor WHERE id = 1 FOR UPDATE")
-                anchor = cur.fetchone()
-                if anchor is not None:
-                    if int(anchor["seq"]) != int(seq) - 1:
-                        raise PostgresError(
-                            "链位冲突：要追加 seq=%s，但链头在 seq=%s"
-                            "（并发写入或链被外部改动）" % (seq, anchor["seq"]))
-                    if anchor["hash"] != prev_hash:
-                        raise PostgresError(
-                            "链位冲突：prev_hash 与链头不符（并发写入或链被外部改动）")
-                cur.execute(
-                    "INSERT INTO events (seq, case_id, kind, at, payload,"
-                    " prev_hash, hash) VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                    (seq, case_id, kind, at, body, prev_hash, digest),
-                )
-                cur.execute(
-                    "UPDATE chain_anchor SET seq=%s, hash=%s, updated_at=%s, proof=%s"
-                    " WHERE id = 1",
-                    (seq, digest, at, proof),
-                )
-            self._conn.commit()
+            anchor = conn.execute(
+                "SELECT seq, hash FROM chain_anchor WHERE id = 1").fetchone()
+            if anchor is not None:
+                if int(anchor["seq"]) != int(seq) or anchor["hash"] != prev_hash:
+                    raise PostgresError(
+                        "链位冲突：要追加 seq=%s / prev=%s，链头在 seq=%s / hash=%s"
+                        "（并发写入或链被外部改动）"
+                        % (seq, prev_hash[:12], anchor["seq"], anchor["hash"][:12]))
+            conn.execute(
+                "INSERT INTO events (seq, case_id, kind, at, payload,"
+                " prev_hash, hash) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (seq, case_id, kind, at, body, prev_hash, digest),
+            )
+            conn.execute(
+                "UPDATE chain_anchor SET hash=%s, updated_at=%s, proof=%s"
+                " WHERE id = 1", (digest, at, proof))
+            self._release_write(commit=True)
         except Exception:
-            try:
-                self._conn.rollback()
-            except Exception:
-                pass
+            self._release_write(commit=False)
             raise
-        finally:
-            self._release_write_lock()
         return Event(seq=seq, case_id=case_id, kind=kind, at=at,
                     payload=dict(payload), prev_hash=prev_hash, hash=digest)
 
-    @_synchronized
     def load_anchor(self) -> Optional[Dict[str, Any]]:
-        row = self._one(
-            "SELECT seq, hash, updated_at, proof FROM chain_anchor WHERE id = 1")
+        with self._borrow() as conn:
+            row = conn.execute(
+                "SELECT seq, hash, updated_at, proof FROM chain_anchor WHERE id = 1"
+            ).fetchone()
         if row is None:
             return None
         if int(row["seq"]) == 0 and row["hash"] == GENESIS_HASH:
             return None            # 只有占位行 = 还没有任何事件
-        return row
+        return dict(row)
 
-    @_synchronized
     def load_events(self, case_id: Optional[str] = None) -> Tuple[Event, ...]:
-        if case_id is None:
-            rows = self._rows("SELECT * FROM events ORDER BY seq")
-        else:
-            rows = self._rows(
-                "SELECT * FROM events WHERE case_id = %s ORDER BY seq", (case_id,))
+        with self._borrow() as conn:
+            if case_id is None:
+                rows = conn.execute("SELECT * FROM events ORDER BY seq").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE case_id = %s ORDER BY seq",
+                    (case_id,)).fetchall()
         return tuple(
             Event(seq=int(r["seq"]), case_id=r["case_id"], kind=r["kind"], at=r["at"],
-                  payload=json.loads(r["payload"]), prev_hash=r["prev_hash"],
+                  payload=_loads(r["payload"]), prev_hash=r["prev_hash"],
                   hash=r["hash"])
             for r in rows
         )
 
     # ---------------- 卷宗 ----------------
-    @_synchronized
     def save_dossier_layer(self, case_id: str, snapshot: LayerSnapshot) -> int:
         """保存一层卷宗，**返回版本号**（口径与 SQLite 形态一致）。
 
         内容未变（content_hash 相同）**不递增**——重试/双击不制造版本噪声。
+        「读旧版 → 算新版本号 → 写新版 → 写历史」在**同一事务**里完成，
+        并发写不会算出两个相同的版本号。
         """
         layer = snapshot.layer.value
-        row = self._one(
-            "SELECT revision, content_hash FROM dossier_layers"
-            " WHERE case_id=%s AND layer=%s", (case_id, layer))
-        if row is not None and row["content_hash"] == snapshot.content_hash:
-            return int(row["revision"])          # 幂等重存
-        revision = (int(row["revision"]) + 1) if row is not None else 1
-        body = json.dumps(dict(snapshot.payload), ensure_ascii=False, sort_keys=True)
-        self._write(
-            "INSERT INTO dossier_layers"
-            " (case_id, layer, payload, content_hash, written_at, revision)"
-            " VALUES (%s,%s,%s,%s,%s,%s)"
-            " ON CONFLICT (case_id, layer) DO UPDATE SET"
-            " payload=excluded.payload, content_hash=excluded.content_hash,"
-            " written_at=excluded.written_at, revision=excluded.revision",
-            (case_id, layer, body, snapshot.content_hash, snapshot.written_at,
-             revision),
-        )
-        self._write(
-            "INSERT INTO dossier_layer_revisions"
-            " (case_id, layer, revision, payload, content_hash, written_at)"
-            " VALUES (%s,%s,%s,%s,%s,%s)"
-            " ON CONFLICT (case_id, layer, revision) DO UPDATE SET"
-            " payload=excluded.payload, content_hash=excluded.content_hash,"
-            " written_at=excluded.written_at",
-            (case_id, layer, revision, body, snapshot.content_hash,
-             snapshot.written_at),
-        )
+        body = _json(dict(snapshot.payload))
+        conn = self._checkout()
+        try:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT revision, content_hash FROM dossier_layers"
+                " WHERE case_id=%s AND layer=%s", (case_id, layer)).fetchone()
+            if row is not None and row["content_hash"] == snapshot.content_hash:
+                conn.execute("COMMIT")
+                return int(row["revision"])          # 幂等重存
+            revision = (int(row["revision"]) + 1) if row is not None else 1
+            conn.execute(
+                "INSERT INTO dossier_layers"
+                " (case_id, layer, payload, content_hash, written_at, revision)"
+                " VALUES (%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (case_id, layer) DO UPDATE SET"
+                " payload=excluded.payload, content_hash=excluded.content_hash,"
+                " written_at=excluded.written_at, revision=excluded.revision",
+                (case_id, layer, body, snapshot.content_hash,
+                 snapshot.written_at, revision),
+            )
+            conn.execute(
+                "INSERT INTO dossier_layer_revisions"
+                " (case_id, layer, revision, payload, content_hash, written_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s)"
+                " ON CONFLICT (case_id, layer, revision) DO UPDATE SET"
+                " payload=excluded.payload, content_hash=excluded.content_hash,"
+                " written_at=excluded.written_at",
+                (case_id, layer, revision, body, snapshot.content_hash,
+                 snapshot.written_at),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._checkin(conn)
         return revision
 
-    @_synchronized
     def load_dossier_layer_revisions(self, case_id: str, layer: Any) -> Tuple[Dict[str, Any], ...]:
         layer_value = layer.value if hasattr(layer, "value") else str(layer)
-        rows = self._rows(
-            "SELECT revision, payload, content_hash, written_at"
-            " FROM dossier_layer_revisions"
-            " WHERE case_id=%s AND layer=%s ORDER BY revision",
-            (case_id, layer_value))
+        with self._borrow() as conn:
+            rows = conn.execute(
+                "SELECT revision, payload, content_hash, written_at"
+                " FROM dossier_layer_revisions"
+                " WHERE case_id=%s AND layer=%s ORDER BY revision",
+                (case_id, layer_value)).fetchall()
         return tuple({
             "revision": int(r["revision"]),
             "content_hash": r["content_hash"],
             "written_at": r["written_at"],
-            "payload": json.loads(r["payload"]),
+            "payload": _loads(r["payload"]),
         } for r in rows)
 
-    @_synchronized
     def load_dossier(self, case_id: str) -> Dossier:
+        with self._borrow() as conn:
+            rows = conn.execute(
+                "SELECT * FROM dossier_layers WHERE case_id = %s ORDER BY layer",
+                (case_id,)).fetchall()
         dossier = Dossier(case_id)
-        rows = self._rows(
-            "SELECT * FROM dossier_layers WHERE case_id = %s ORDER BY layer",
-            (case_id,))
         for row in rows:
             layer = DossierLayer(row["layer"])
             dossier._layers[layer] = LayerSnapshot(
                 layer=layer,
-                payload=json.loads(row["payload"]),
+                payload=_loads(row["payload"]),
                 content_hash=row["content_hash"],
                 written_at=row["written_at"],
                 revision=int(row["revision"]),
@@ -478,11 +608,8 @@ class PostgresRepository:
 
     # ---------------- 迁移 ----------------
     def _migrate(self) -> None:
-        """给**老库**补列 / 补历史版本（与 SQLite 形态的 ``_migrate`` 同口径）。
-
-        postgres 9.6+ 支持 ``ADD COLUMN IF NOT EXISTS``，所以这里用 PG 原生写法；
-        老行的内容补进历史表——否则「旧稿」这一版就永远没了。
-        """
+        """给**老库**补列 / 补历史版本（与 SQLite 形态的 ``_migrate`` 同口径）。"""
+        conn = self._conn
         for sql in (
             "ALTER TABLE opinions ADD COLUMN IF NOT EXISTS revision"
             " INTEGER NOT NULL DEFAULT 1",
@@ -491,13 +618,13 @@ class PostgresRepository:
             "ALTER TABLE chain_anchor ADD COLUMN IF NOT EXISTS proof"
             " TEXT NOT NULL DEFAULT ''",
         ):
-            self._write(sql)
-        self._write(
+            conn.execute(sql)
+        conn.execute(
             "INSERT INTO opinion_revisions"
             " (case_id, opinion_id, revision, payload, written_at)"
             " SELECT case_id, opinion_id, revision, payload, written_at FROM opinions"
             " ON CONFLICT (case_id, opinion_id, revision) DO NOTHING")
-        self._write(
+        conn.execute(
             "INSERT INTO dossier_layer_revisions"
             " (case_id, layer, revision, payload, content_hash, written_at)"
             " SELECT case_id, layer, revision, payload, content_hash, written_at"
@@ -505,7 +632,6 @@ class PostgresRepository:
             " ON CONFLICT (case_id, layer, revision) DO NOTHING")
 
     # ---------------- 意见 ----------------
-    @_synchronized
     def save_opinion(self, case_id: str, opinion: Any) -> int:
         """保存一条意见，**返回版本号**（口径与 SQLite 形态一致）。
 
@@ -514,65 +640,98 @@ class PostgresRepository:
         """
         payload = opinion.to_dict() if hasattr(opinion, "to_dict") else dict(opinion)
         opinion_id = payload.get("opinion_id", "")
-        body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        row = self._one(
-            "SELECT revision, payload FROM opinions"
-            " WHERE case_id=%s AND opinion_id=%s", (case_id, opinion_id))
-        if row is not None and row["payload"] == body:
-            return int(row["revision"])          # 幂等重存
-        revision = (int(row["revision"]) + 1) if row is not None else 1
+        body = _json(payload)
         moment = utc_now()
-        self._write(
-            "INSERT INTO opinions (case_id, opinion_id, payload, written_at, revision)"
-            " VALUES (%s,%s,%s,%s,%s)"
-            " ON CONFLICT (case_id, opinion_id) DO UPDATE SET"
-            " payload=excluded.payload, written_at=excluded.written_at,"
-            " revision=excluded.revision",
-            (case_id, opinion_id, body, moment, revision),
-        )
-        self._write(
-            "INSERT INTO opinion_revisions"
-            " (case_id, opinion_id, revision, payload, written_at)"
-            " VALUES (%s,%s,%s,%s,%s)"
-            " ON CONFLICT (case_id, opinion_id, revision) DO UPDATE SET"
-            " payload=excluded.payload, written_at=excluded.written_at",
-            (case_id, opinion_id, revision, body, moment),
-        )
+        conn = self._checkout()
+        try:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT revision, payload FROM opinions"
+                " WHERE case_id=%s AND opinion_id=%s", (case_id, opinion_id)).fetchone()
+            if row is not None and row["payload"] == body:
+                conn.execute("COMMIT")
+                return int(row["revision"])          # 幂等重存
+            revision = (int(row["revision"]) + 1) if row is not None else 1
+            conn.execute(
+                "INSERT INTO opinions (case_id, opinion_id, payload, written_at,"
+                " revision) VALUES (%s,%s,%s,%s,%s)"
+                " ON CONFLICT (case_id, opinion_id) DO UPDATE SET"
+                " payload=excluded.payload, written_at=excluded.written_at,"
+                " revision=excluded.revision",
+                (case_id, opinion_id, body, moment, revision),
+            )
+            conn.execute(
+                "INSERT INTO opinion_revisions"
+                " (case_id, opinion_id, revision, payload, written_at)"
+                " VALUES (%s,%s,%s,%s,%s)"
+                " ON CONFLICT (case_id, opinion_id, revision) DO UPDATE SET"
+                " payload=excluded.payload, written_at=excluded.written_at",
+                (case_id, opinion_id, revision, body, moment),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            self._checkin(conn)
         return revision
 
-    @_synchronized
     def load_opinion_revisions(self, case_id: str, opinion_id: str) -> Tuple[Dict[str, Any], ...]:
-        rows = self._rows(
-            "SELECT revision, payload, written_at FROM opinion_revisions"
-            " WHERE case_id=%s AND opinion_id=%s ORDER BY revision",
-            (case_id, opinion_id))
+        with self._borrow() as conn:
+            rows = conn.execute(
+                "SELECT revision, payload, written_at FROM opinion_revisions"
+                " WHERE case_id=%s AND opinion_id=%s ORDER BY revision",
+                (case_id, opinion_id)).fetchall()
         return tuple({
             "revision": int(r["revision"]),
             "written_at": r["written_at"],
-            "payload": json.loads(r["payload"]),
+            "payload": _loads(r["payload"]),
         } for r in rows)
 
-    @_synchronized
     def load_opinions(self, case_id: str) -> Tuple[Dict[str, Any], ...]:
-        rows = self._rows(
-            "SELECT payload, revision FROM opinions WHERE case_id = %s"
-            " ORDER BY opinion_id", (case_id,))
+        with self._borrow() as conn:
+            rows = conn.execute(
+                "SELECT payload, revision FROM opinions WHERE case_id = %s"
+                " ORDER BY opinion_id", (case_id,)).fetchall()
         out = []
         for row in rows:
-            payload = json.loads(row["payload"])
+            payload = _loads(row["payload"])
             payload["revision"] = int(row["revision"])
             out.append(payload)
         return tuple(out)
 
     # ---------------- 关闭 ----------------
-    @_synchronized
     def close(self) -> None:
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            self._release_write_lock()
             try:
                 conn.close()
             except Exception:
                 pass
             self._conn = None
+        # 关掉池里的空闲连接
+        while True:
+            try:
+                idle = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                idle.close()
+            except Exception:
+                pass
+        with self._pool_lock:
+            self._created = 0
         self._closed = True
+
+
+def _json(payload: Any) -> str:
+    import json
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _loads(text: str) -> Any:
+    import json
+    return json.loads(text)
