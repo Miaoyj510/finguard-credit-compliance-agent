@@ -37,6 +37,44 @@ def _reconfigure_streams() -> None:
             pass
 
 
+def port_owner(port: int) -> str:
+    """谁占着这个端口（Windows）。查不到就返回空串。"""
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
+        for line in proc.stdout.splitlines():
+            if ":%d " % port in line and "LISTENING" in line:
+                return line.strip()[-6:]
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_port_free(port: int) -> None:
+    """**端口被占就直接拒**——绝不默默连到别人的服务上。
+
+    这不是洁癖：切片 10.1 的演示准备时，遗留的 dev 容器占着 8765，
+    脚本「起 API」失败却没报错，界面取数连到的是**容器里的旧镜像**——
+    静态页 404、登录 501，看起来像产品坏了，其实是端口被占。
+    **演示事故多半是环境事故，不是代码事故。**
+    """
+    import socket
+    probe = socket.socket()
+    try:
+        probe.connect(("127.0.0.1", port))
+        probe.close()
+    except OSError:
+        return          # 没人监听 → 端口可用
+    owner = port_owner(port)
+    raise SystemExit(
+        "✗ 端口 %d 已被占用（PID %s）——**先停掉它再演示**，否则界面会连到别人的服务。\n"
+        "  查：netstat -ano | findstr :%d\n"
+        "  若是本项目的 docker 容器：docker compose --project-name finguard-dev down"
+        % (port, owner or "?", port))
+
+
 class Step:
     """一步演示：标题 + 命令 + 成功判据。"""
 
@@ -100,15 +138,63 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
              "--concurrency", "50", "--duration", "10", "--ramp", "5",
              "--out", os.path.join(ROOT, "docs", "reports", "load_test_demo.md")]))
 
+    # 压测那步需要**一个跑着的 API**——演示脚本必须自己起，
+    # 不能指望「事先有人起着」（答辩现场没人会替你做这一步）。
+    api_proc = None
+    if not args.quick:
+        api_env = dict(os.environ)
+        api_env["PYTHONPATH"] = SRC
+        api_env["FINGUARD_IDENTITY_DB"] = os.path.join(ROOT, "data", "identity.db")
+        api_env["FINGUARD_DB_PATH"] = db_target
+        api_env["FINGUARD_API_HOST"] = "127.0.0.1"
+        api_env["FINGUARD_API_PORT"] = str(args.port)
+        api_env["FINGUARD_REQUIRE_AUTH"] = "1"
+        print("· 启动临时 API（压测用）：127.0.0.1:%d" % args.port)
+        ensure_port_free(args.port)
+        api_proc = subprocess.Popen([sys.executable, "-m", "finguard.api"],
+                                    cwd=ROOT, env=api_env,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        import urllib.request
+        deadline = time.time() + 25
+        ready = False
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(
+                        "http://127.0.0.1:%d/api/health" % args.port, timeout=3) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                pass
+            time.sleep(0.4)
+        if not ready:
+            print("✗ 临时 API 未就绪——压测这步会失败，先查启动日志")
+            if api_proc is not None:
+                api_proc.terminate()
+            return 1
+        print("· 临时 API 已就绪")
+
     results: List[Tuple[bool, str]] = []
-    for step in steps:
-        ok, detail = step.run()
-        results.append((ok, step.title))
-        mark = "✓" if ok else "✗"
-        print("%s %s" % (mark, step.title))
-        if not ok:
-            print(detail)
-        print("-" * 74)
+    try:
+        for step in steps:
+            ok, detail = step.run()
+            results.append((ok, step.title))
+            mark = "✓" if ok else "✗"
+            print("%s %s" % (mark, step.title))
+            if not ok:
+                print(detail)
+            print("-" * 74)
+    finally:
+        if api_proc is not None:
+            try:
+                api_proc.terminate()
+                api_proc.wait(timeout=10)
+            except Exception:
+                try:
+                    api_proc.kill()
+                except Exception:
+                    pass
 
     passed = sum(1 for ok, _ in results if ok)
     print("结果：%d / %d 步通过" % (passed, len(results)))

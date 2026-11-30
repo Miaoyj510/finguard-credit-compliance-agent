@@ -70,12 +70,29 @@ python scripts/release_drill.py           # 灰度四档 + 回滚 + 告警
 python scripts/dr_drill.py                # 主备切换 + RTO/RPO
 ```
 
+**为什么跳过数会变**（被问到「是不是不一样了」时的答案）：
+
+| 跳过项 | 触发条件 |
+| --- | --- |
+| `TestPostgresContract`（类级） | 没设 `FINGUARD_TEST_PG_DSN` → **postgres 契约未评测**（不是通过）；跑 `python scripts/pg_check.py` 才有结论 |
+| `test_postgres缺依赖时抛错不降级` | 本机**装了** psycopg → 这条「缺依赖必须报错」的用例没法构造 → 跳过 |
+| 两个「未实现切片/批次」占位 | 恒定跳过（空套件不稀释通过率） |
+
+所以**换一台机器，跳过数就会变**——但**总数 996 不变**。
+要的是「全部通过 + 跳过项逐个具名」，不是某个固定数字。
+
 **演示前 5 分钟自检清单**：
 
-- [ ] `python scripts/verify.py` 全绿（当前 990 / 996 通过 + 6 跳过）
+- [ ] `python scripts/verify.py` 全绿（**本机实测 992 / 996 通过 + 4 跳过**；
+      评审树记录为 990 / 996 + 6 跳过——**差的 2 项是环境差异不是质量差异**，
+      见下方「为什么跳过数会变」）
 - [ ] `python scripts/demo_all.py --quick` 5 / 5 步通过
 - [ ] 浏览器能开 `http://127.0.0.1:8765/login.html`（先起 API）
 - [ ] `data/finguard.db` 有数据（没有就跑一次 `demo_sign_flow.py`）
+- [ ] **8765 端口是空的**：`netstat -ano | findstr :8765` 无 LISTENING。
+      有的话多半是遗留的 docker 容器——`docker compose --project-name finguard-dev down`。
+      （踩过的坑：容器占着端口，浏览器连到**容器里的旧镜像**，静态页 404、登录 501，
+      看着像产品坏了，其实是**连错了服务**。现在 `demo_all.py` 端口被占会**直接拒**。）
 - [ ] **代理开着**（推 GitHub 用；演示本身不联网，只有模型调用需要）
 
 ---
@@ -190,7 +207,7 @@ staging 复测、模型调用路径的并发、峰值持续时长**都还没做*
 
 | 指标 | 值 | 出处 |
 | --- | --- | --- |
-| 全量回归 | **990 / 996 通过（6 项跳过）** | `python scripts/verify.py` |
+| 全量回归 | **本机 992 / 996 通过（4 项跳过）**；评审树 990 / 996 + 6 跳过 | `python scripts/verify.py` |
 | 安全探针（闸门 / 回放 / 贷后） | 三组**全部拦截** | `verify.py --checkpoint milestone` |
 | 评测指标 | **13 项达标 + 1 项显式未评测** | `python scripts/run_eval.py` |
 | GATE-8 | **达标 10 / 未达标 0 / 未评测 10** | `python scripts/gate8_check.py` |

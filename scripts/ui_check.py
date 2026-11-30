@@ -83,6 +83,21 @@ def check(base: str, *, account: Tuple[str, str] = DEMO_ACCOUNT) -> List[Tuple[s
 
     client = Client(base)
 
+    # 0) **先确认连的是不是 FinGuard**——连错了服务，后面每项都白测。
+    #    切片 10.1 的演示准备时，遗留容器占着端口，脚本连到旧镜像，
+    #    静态页 404 / 登录 501，看着像产品坏了，其实连错了服务。
+    status, body = client.get("/api/health")
+    fingerprint_ok = False
+    try:
+        health = json.loads(body)
+        fingerprint_ok = (health.get("status") == "ok"
+                          and "case_count" in health and "event_count" in health)
+    except Exception:
+        health = {}
+    add("连的是 FinGuard 自身（健康端点指纹）",
+        "HTTP %d，字段=%s" % (status, "、".join(sorted(health)) or "无"),
+        fingerprint_ok)
+
     # 1) 未登录时案件接口必须 401（否则是「没鉴权也放行」）
     status, _ = client.get("/api/cases")
     add("未登录访问 /api/cases → 401", "HTTP %d" % status, status == 401)
