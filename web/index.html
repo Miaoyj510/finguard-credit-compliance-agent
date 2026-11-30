@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="assets/app.css">
 
 </head>
-<body>
+<body data-page="cases">
 <div class="app-shell">
   <aside class="side">
     <div class="brand"><span class="brand-mark">FG</span><span class="brand-name">FinGuard</span></div>
@@ -28,41 +28,24 @@
     </div>
     <section class="card" aria-labelledby="list-head">
       <div class="card-head">
-        <h2 id="list-head" class="card-title">在办案件（示意数据）</h2>
-        <span class="muted">全部为合成数据，不含真实客户信息</span>
+        <h2 id="list-head" class="card-title">在办案件</h2>
+        <span class="muted" id="case-count">数据来自服务端只读 API · 全部为合成数据，不含真实客户信息</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr><th>案件号</th><th>产品</th><th>机构</th><th>业务发生日</th><th>阶段</th><th>覆盖度</th><th>操作</th></tr>
           </thead>
-          <tbody>
-            <tr>
-              <td class="mono">FG-20261114-000123</td><td>小额经营贷</td><td>二级分行</td><td class="mono">2026-10-28</td>
-              <td><span class="badge badge-warning">审查意见成稿</span></td>
-              <td class="mono">41 / 9 / 2</td>
-              <td><a class="btn btn-sm" href="workbench.html">打开工作台</a></td>
-            </tr>
-            <tr>
-              <td class="mono">FG-20261112-000088</td><td>小额经营贷</td><td>一级分行</td><td class="mono">2026-10-26</td>
-              <td><span class="badge badge-warning">冲突裁决等待</span></td>
-              <td class="mono">33 / 11 / 8</td>
-              <td><a class="btn btn-sm" href="adjudication.html">去裁决</a></td>
-            </tr>
-            <tr>
-              <td class="mono">FG-20260930-000041</td><td>对公流贷</td><td>二级分行</td><td class="mono">2026-09-30</td>
-              <td><span class="badge badge-primary">贷后监测中</span></td>
-              <td class="mono">—</td>
-              <td><a class="btn btn-sm" href="alerts.html">查看预警池</a></td>
-            </tr>
-            <tr>
-              <td class="mono">FG-20260918-000019</td><td>小额经营贷</td><td>二级分行</td><td class="mono">2026-09-18</td>
-              <td><span class="badge badge-success">已归档</span></td>
-              <td class="mono">48 / 6 / 0</td>
-              <td><a class="btn btn-sm" href="replay.html">回放</a></td>
-            </tr>
+          <tbody id="case-rows">
+            <!-- 真实数据由 app.js 从只读 API 拉取后渲染（切片 9.8） -->
           </tbody>
         </table>
+      </div>
+      <div class="muted" id="case-empty" hidden>
+        库里还没有案件。先运行 <code>python scripts/demo_sign_flow.py</code>
+        造一件端到端案件（含闸门签核留痕），再刷新本页。
+        <br>列表渲染格式示例（编号与金额用等宽字体）：
+        <span class="mono">FG-20261114-000123 · 41 / 9 / 2</span>
       </div>
     </section>
 

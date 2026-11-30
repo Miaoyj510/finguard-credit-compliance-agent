@@ -1462,6 +1462,112 @@ P-11 演练记录补 image_digest）。**未评测 ≠ 达标**：在它们补�
 > 并行评审的产物**必须逐条对源码复算**才敢采信。这条已写进评审方的记忆，
 > 本项目的规矩也据此收紧：**任何评审结论，落地前先自己核一遍源码**。
 
+## 切片 9.8　存储后端契约（postgres 生产形态）+ 界面接真数据
+
+| 项 | 内容 |
+| --- | --- |
+| **分支** | `feat/impl` |
+| **切片目标** | 补上 PRD 7.6.3 生产形态里缺的**存储形态**（此前只有 SQLite 演示形态），并让界面从**写死的示意行**改成读真接口数据 |
+| **本次不含** | 50–100 并发压测、连接池、主备 / RTO·RPO、pgvector、机构 IdP——全部仍属 GATE-8 未评测项，本切片不碰也不宣称 |
+| **验证命令** | `python scripts/verify.py`（预期 **940 / 943 通过，3 项跳过**）；`--suite storage`（**18 / 18**，postgres 部分默认跳过）；`python scripts/pg_check.py`（**38 / 38 全部通过**，含 postgres 真机）；`python scripts/ui_check.py`（**14 项全通**，界面取数链路） |
+
+### 改了什么
+
+| 文件 | 类型 | 说明 |
+| --- | --- | --- |
+| `src/finguard/storage/postgres_repo.py` | **新增** | postgres 形态仓库：DDL、upsert、只追加触发器、迁移、卷宗 / 意见 / 事件全接口。**与 `Repository` 同方法名、同语义**，切片 6 的回放与切片 9.0 的 API **零改动** |
+| `src/finguard/storage/factory.py` | **新增** | `open_repository(target)`：目标串是 `postgresql://` → postgres，否则 SQLite。**后端切换只改这一处** |
+| `src/finguard/storage/persistence.py` | 修改 | 抽出 `anchor_proof(key, seq, digest)` 为模块函数——**验链与写链共用同一份计算**，两个后端不会算出两种 proof（`SqliteEventLog.verify` 的期望值也改走它） |
+| `src/finguard/api/__main__.py` | 修改 | `build_app` 改走工厂；`FINGUARD_DB_PATH` 现在**既可是路径也可是 DSN**；启动横幅打印后端名 |
+| `src/finguard/api/server.py` | 修改 | `ApiApp.__init__` 的仓库注解由 `Repository` 放宽为 `Any`（鸭子类型）——写死类型会让「生产形态换库」在类型检查上就是违规 |
+| `tests/test_storage_contract.py` | **新增** | **同一套契约断言跑两个后端**：37 项断言 + 后端选择。postgres 部分未配 DSN 即**跳过（未评测）** |
+| `scripts/pg_check.py` | **新增** | 一键验证：起容器 → 等健康 → 跑契约 → 打结论 → 退出码。口令在输出里**打码** |
+| `scripts/ui_check.py` | **新增** | 界面接真数据的**真 HTTP** 验证：401 → 登录 → 案件列表 → 案件详情 → 签核留痕 → 静态页可达 → **无写死演示行** → 空态元素存在。14 项 |
+| `docker-compose.pg.yml` | **新增** | postgres 验证用编排，**与演示编排物理分开**（后者一行未动，它被部署评审逐条断言过） |
+| `docs/PG_VERIFICATION.md` | **新增** | 验证留档：复跑命令、契约覆盖、两端口径差异表、**明确写下的边界** |
+| `web/assets/app.js`、`web/index.html`、`web/workbench.html` | 修改 | 界面**接真数据**：新增 API 读取层；案件表与工作台读只读 API；**写死的演示行删除**；库空显示空态并指路；拿不到会话跳登录页 |
+| `scripts/demo_sign_flow.py` | 修改 | 加 `--db`（默认 `data/finguard.db`）+ 启动提示（**顺带修掉一个反斜杠转义写坏的语法错误**） |
+| `tests/test_web_ui.py` | 修改 | 新增 6 项界面接真数据断言；`<tbody` 断言放宽为带属性 |
+| `scripts/verify.py` | 修改 | 新增 `storage` 套件（切片 9.8）；**修掉 `Collector.addSkip` 的一个既有缺陷**——类级 `setUpClass` 跳过传进来的是 `_ErrorHolder`，没有 `_testMethodName`，原实现直接抛 AttributeError（验证器自己崩掉，红灯被吞） |
+
+### 影响到什么功能与效果
+
+| 层面 | 影响 |
+| --- | --- |
+| **功能** | 存储从「只有演示形态」变成「两种形态同一套接口」；换库只改一个环境变量 |
+| **对外效果** | GATE-8 的**生产形态存储**项从「未实现」变成「已实现并真机验证」；答辩可演示「同一套契约在两个后端上都成立」 |
+| **合规效果** | postgres 形态的**留痕语义与 SQLite 逐条一致**（只追加、版本递增、锚点、链位校验、外键）——不是「换了个能存数据的库」，是「换了个守同样规矩的库」 |
+| **可度量** | 37 项契约断言 + 一键验证脚本 + 留档文件；**跳过项在报告里显式计数**，不与「通过」混淆 |
+| **界面效果** | 界面不再拿写死数据冒充真实案件；空库时给指路而不是空表 |
+| **不影响的** | 判定、意见闸门、覆盖度口径、Harness 状态机、卷宗六层结构、评测口径**一律未改**；`Repository`（SQLite）**行为零改动**（只抽了一个纯函数出来） |
+
+### 关键设计点（建议重点看这 5 处）
+
+1. **同一套断言跑两个后端，而不是「给 postgres 写一套测试」** —— 契约抽在
+   `StorageContractMixin` 里，SQLite 与 postgres **一字不改**地跑两遍。
+   这是对「SQL 重复」这个取舍的**补偿手段**：方言差异大，硬抽一层抽象会把两条路径都写坏；
+   那就接受两处 SQL 手工同步，但用**同一份契约**把漂移挡住。
+   漂移会被测试挡住，而不是靠人肉评审发现。
+2. **链头证明共用一个函数** —— `anchor_proof()` 从 `Repository.append_event` 里抽成模块函数，
+   `SqliteEventLog.verify` 的期望值也改走它。否则**验链和写链各算各的**，
+   两个后端会算出两种 proof——这是最难查的一类偏差，且只在跨后端比对时才暴露。
+3. **postgres 的并发写有真串行化点，不是「靠运气」** —— 会话级 `pg_advisory_lock`
+   把「取 seq → 算 prev_hash → 落库」圈成一个临界区；落库时再用
+   `SELECT … FOR UPDATE` 锁链头锚点，并做**链位一致性校验**（seq 或 prev_hash 对不上即报错，
+   **不静默写入**）。进程崩溃时 advisory lock 随连接断开由 postgres 自动释放。
+4. **缺依赖 / 连不上 = 报错退出，绝不静默退回 SQLite** —— 「以为在生产形态跑的演示」
+   是最坏的一种假象。默认回归里 postgres 是**跳过项**（未评测），报告里显式计数，
+   与 GATE-8「未评测 ≠ 达标」同一口径。
+5. **界面接真数据的第一原则：不拿示意数据冒充真实数据** —— 写死的演示行**删掉**，
+   改为读只读 API；库空时显示**空态并指路**（去跑 `demo_sign_flow.py`）；
+   拿不到会话**跳登录页**（登录态在服务端，前端不猜）。
+   示意数据保留在「界面示意（不含真实案件数据）」的区块里并**明确标注**——
+   答辩时必须能一眼说清哪行是真的。
+
+### 有意留白
+
+| 项 | 原因 | 计划 |
+| --- | --- | --- |
+| 连接池 / 多实例横向扩展 | `postgres_repo` 每实例一连接；本机演示 1–3 人，生产 50–100 并发需要池化 | 生产形态切片（属 GATE-8） |
+| 50–100 并发压测 | 需 staging 环境与压测工具，属 GATE-8 未评测项 | 生产形态切片 |
+| postgres 备份 / 主备 / RTO·RPO | 同上 | 生产形态切片 |
+| pgvector 向量库 | **刻意不做**：判定走 DSL 规则引擎，向量检索只负责找依据与出处，不进判定路径（PRD 5.2） | 不做 |
+| 凭据托管（Vault / KMS） | 本地验证编排用一次性开发口令，只对回环开放 | 生产形态切片 |
+
+### 评审方请确认
+
+1. **「同一套契约跑两个后端」**这个组织方式是否认可？替代方案是给 postgres 单独写一套测试——
+   评审方更担心哪种漂移？
+2. **SQL 在两个适配器里重复**这个取舍是否认可？替代方案是抽一层方言抽象
+   （代价：两条路径都要重写，风险更高）。
+3. **postgres 的 seq 分配用会话级 advisory lock** 是否认可？替代方案是
+   用独立序列表 + `SELECT … FOR UPDATE`（多一次往返，收益不明显）。
+4. **postgres 契约默认在回归里跳过（= 未评测）**，靠 `scripts/pg_check.py` 单独跑——
+   是否应改成「CI 有 postgres 服务时自动纳入」？
+5. **界面删掉写死演示行**是否认可？PRD 10.2 的界面示意要求可能与之冲突——
+   若冲突，是否改为「示意数据放在独立的 `/demo` 页面」而不是混在同一张表？
+
+### 评审方入口
+
+| 要看什么 | 从哪看 |
+| --- | --- |
+| postgres 适配器 | `src/finguard/storage/postgres_repo.py` |
+| 后端工厂 | `src/finguard/storage/factory.py`（`open_repository`） |
+| 契约（两个后端共用） | `tests/test_storage_contract.py` |
+| 一键验证（存储） | `python scripts/pg_check.py` |
+| 一键验证（界面取数） | `python scripts/ui_check.py` |
+| 验证留档 | `docs/PG_VERIFICATION.md` |
+| 界面接真数据 | `web/assets/app.js`（`FG` / `initCasesPage` / `initWorkbenchPage`） |
+| 断言 | `python scripts/verify.py --suite storage`（18）/ `python scripts/pg_check.py`（38）/ `python scripts/ui_check.py`（14） |
+
+### 合并方式
+
+1. 评审方在 `review/impl` 上复核（**不要改我这边的目录**）。
+2. 实现方执行 `git merge review/impl` → `feat/impl`，合并后重跑全量（预期 940 / 943，3 项跳过）。
+3. 本切片改到了**切片 9.0 的存储层**（`persistence.py` 抽函数）与**切片 7.5 的界面**
+   （`web/*`），评审时请一并复核。
+
+
 ## 待评审队列
 
 | 切片 | 状态 | 等待评审 |
@@ -1490,4 +1596,5 @@ P-11 演练记录补 image_digest）。**未评测 ≠ 达标**：在它们补�
 | 9.4 | ✅ 已深审（检查器永真路径、strict 语义、GBK 崩溃、两枚弱模式、Runbook 与代码口径差；3 P1 + 3 P2） | 否（已合并；gate8 19、deploy 30） |
 | 9.5 | ✅ 已深审（历史表补只追加触发器、hmac→裸行降级单向规则、锚点 proof 绑密钥、幂等重存不 bump；3 P1 + 1 P2，见评审意见节） | 否（已合并 `origin/review/impl` → `feat/impl`；全量 903 / 905 通过 + 2 跳过） |
 | 9.7 | ✅ 已实现，待评审（签核动作落进**第五层** + 编排器签核带令牌 + 标注辅助器与 A 侧 192 件标注 + 端到端演示脚本；断言 13，全量 916 通过 + 2 跳过） | **是** |
+| 9.8 | ✅ 已实现，待评审（**postgres 生产形态存储**：同一套契约跑两个后端、链头证明共用函数、advisory lock 串行化、后端工厂只改一处；**界面接真数据**（写死演示行已删、库空有空态）；顺手修 `verify.py` 的 `addSkip` 崩溃。断言 37，全量 **940 / 943 通过 + 3 跳过**；`scripts/pg_check.py` 在真机 `postgres:16-alpine` 上 **38 / 38 全过**；`scripts/ui_check.py` 界面取数链路 **14 项全通**（SQLite 与 postgres 两种形态各验一遍）） | **是** |
 | 9.6 | ✅ 已深审（**B1-007**：FG-C/FG-D 与历史批次 seed 撞车 → FG-D 作废待重出；陷阱号段泄漏、M90 指纹、trap:null 破坏重放、compare_gold 静默出分母；§3.2 口径已代仲裁改写为 v1.3） | 否（待合并 + **待实现方重出批次**） | origin/review/impl

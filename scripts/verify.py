@@ -160,6 +160,11 @@ SUITES: Dict[str, Dict] = {
         "desc": "部署形态与生产就绪（Docker 化 / 三环境隔离 / 幂等部署 / 回滚）",
         "modules": ["tests.test_deploy"],
     },
+    "storage": {
+        "slice": 9.8,
+        "desc": "存储后端契约（SQLite / postgres 同一套断言 · 生产形态）",
+        "modules": ["tests.test_storage_contract"],
+    },
 }
 
 SLICE_TITLES = {
@@ -183,6 +188,7 @@ SLICE_TITLES = {
     9.5: "链密钥与 revision 列（改写留痕）",
     9.6: "金标放量批次与陷阱件（协议 v1.2 §10）",
     9.7: "签核动作落库 / 第五层可查 / 标注辅助器 / 端到端演示",
+    9.8: "存储后端契约（postgres 适配器）与界面接真数据",
 }
 
 GREEN = "\033[92m"
@@ -235,7 +241,12 @@ class Collector(unittest.TextTestResult):
 
     def addSkip(self, test, reason):                # type: ignore[override]
         super().addSkip(test, reason)
-        self.rows.append((test.__class__.__module__, test._testMethodName, "SKIP"))
+        # 类级 setUpClass 跳过传进来的是 _ErrorHolder，没有 _testMethodName——
+        # 与 addError 同一个坑（评审修正口径：不静默崩，崩也要报得出来）。
+        name = getattr(test, "_testMethodName", None) or str(test)
+        module = getattr(getattr(test, "cls", None), "__module__",
+                         test.__class__.__module__)
+        self.rows.append((module, name, "SKIP"))
 
 
 def enabled_suites() -> List[str]:

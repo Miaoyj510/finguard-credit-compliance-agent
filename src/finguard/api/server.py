@@ -109,7 +109,9 @@ class ApiApp:
 
     def __init__(
         self,
-        repository: Repository,
+        repository: Any,          # 鸭子类型：SQLite / postgres 两个适配器同接口
+                                  # （切片 9.8）。注解刻意不写死 Repository——
+                                  # 写死了会让「生产形态换库」在类型检查上就是违规。
         *,
         event_log: Optional[SqliteEventLog] = None,
         doc_store: Optional[Any] = None,

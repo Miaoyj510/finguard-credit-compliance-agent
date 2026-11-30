@@ -129,7 +129,8 @@ class TestAccessibility(unittest.TestCase):
             html = page(name)
             if "<table>" in html:
                 self.assertIn("<thead>", html, name)
-                self.assertIn("<tbody>", html, name)
+                # 允许带属性（<tbody id="...">）——要的是「有 tbody 元素」，不是裸标签
+                self.assertIn("<tbody", html, name)
 
     def test_覆盖度条有无障碍描述(self):
         html = page("workbench.html")
@@ -527,3 +528,43 @@ class TestIdentityIsServerSide(unittest.TestCase):
         """fail-closed：会话没回来之前，签核按钮就是不可点的。"""
         self.assertIn("applyGateQualification(null)", self.appjs)
         self.assertIn("signs[i].disabled = !ok", self.appjs)
+
+
+class TestRealDataWiring(unittest.TestCase):
+    """切片 9.8：界面数据**来自只读 API**，不是写死的演示行。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with io.open(os.path.join(cls.root, "web", "index.html"), encoding="utf-8") as fh:
+            cls.index = fh.read()
+        with io.open(os.path.join(cls.root, "web", "workbench.html"), encoding="utf-8") as fh:
+            cls.workbench = fh.read()
+        with io.open(os.path.join(cls.root, "web", "assets", "app.js"), encoding="utf-8") as fh:
+            cls.appjs = fh.read()
+
+    def test_案件列表页声明页面并留出渲染容器(self):
+        self.assertIn('data-page="cases"', self.index)
+        self.assertIn('id="case-rows"', self.index)
+        self.assertIn('id="case-empty"', self.index)
+
+    def test_列表里没有写死的演示数据行(self):
+        """真实数据由 API 渲染；写死的行会让人分不清哪行是真的。"""
+        body = self.index.split('<tbody id="case-rows">')[1].split("</tbody>")[0]
+        self.assertNotIn("<tr>", body, "列表容器里仍有写死的数据行")
+
+    def test_空态指路而不是空白(self):
+        self.assertIn("demo_sign_flow.py", self.index)
+
+    def test_前端从只读API取数且带会话(self):
+        self.assertIn('FG.get("/api/cases")', self.appjs)
+        self.assertIn('FG.get("/api/session")', self.appjs)
+        self.assertIn('credentials: "same-origin"', self.appjs)
+
+    def test_工作台读真实案件与签核留痕(self):
+        self.assertIn('data-page="workbench"', self.workbench)
+        self.assertIn('id="wb-real"', self.workbench)
+        self.assertIn("/signatures", self.appjs)
+
+    def test_拿不到会话就跳登录页(self):
+        self.assertIn('window.location.href = "login.html"', self.appjs)

@@ -276,6 +276,160 @@
     side.appendChild(box);
   }
 
+  /* ---------- API 读取层（切片 9.8：界面接真数据） ----------
+     页面数据**一律来自只读 API**（同源、带会话）：
+       · 拿不到会话 → 跳登录页（登录态在服务端，前端不猜）；
+       · 拿得到会话但库里没数据 → 显示**空态**并指路，不拿示意数据冒充真实数据。
+     ⚠ 示意数据（静态写死的那几行）保留但**明确标注**「界面示意」——
+       两者混在一起，答辩时说不清哪行是真的。 */
+  var FG = {
+    get: function (path) {
+      if (!window.fetch) { return Promise.resolve(null); }
+      return fetch(path, {
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+      }).then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; });
+    },
+    esc: function (text) {
+      return String(text === undefined || text === null ? "" : text)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    },
+    stage: function (stage) {
+      var map = {
+        S0: "受理", S1: "事实层", S2: "规则绑定", S3: "审查意见",
+        GATE_A: "GATE-A 待签核", GATE_B: "GATE-B 待签核", GATE_C: "GATE-C 待签核",
+        S4: "放行", S5: "处置", S6: "归档"
+      };
+      return map[stage] || stage || "—";
+    },
+    badge: function (stage) {
+      if (stage === "GATE_A" || stage === "GATE_B" || stage === "GATE_C") {
+        return '<span class="badge badge-warning">' + FG.esc(FG.stage(stage)) + "</span>";
+      }
+      if (stage === "S6") { return '<span class="badge badge-success">' + FG.esc(FG.stage(stage)) + "</span>"; }
+      return '<span class="badge badge-primary">' + FG.esc(FG.stage(stage)) + "</span>";
+    }
+  };
+
+  function initCasesPage() {
+    var body = document.getElementById("case-rows");
+    var empty = document.getElementById("case-empty");
+    var count = document.getElementById("case-count");
+    FG.get("/api/session").then(function (session) {
+      if (!session) { window.location.href = "login.html"; return; }
+      return FG.get("/api/cases").then(function (data) {
+        if (!data) { if (empty) { empty.hidden = false; } return; }
+        var cases = data.cases || [];
+        if (count) { count.textContent = "共 " + cases.length + " 件（来自服务端只读 API）"; }
+        if (!cases.length) {
+          if (empty) { empty.hidden = false; }
+          return;
+        }
+        if (empty) { empty.hidden = true; }
+        var html = "";
+        for (var i = 0; i < cases.length; i++) {
+          var c = cases[i];
+          html += "<tr>"
+            + '<td class="mono">' + FG.esc(c.case_id) + "</td>"
+            + "<td>" + FG.esc(c.product_type) + "</td>"
+            + "<td>" + FG.esc(c.org_level) + "</td>"
+            + '<td class="mono">' + FG.esc(c.business_date) + "</td>"
+            + "<td>" + FG.badge(c.stage) + "</td>"
+            + '<td class="mono">—</td>'
+            + '<td><a class="btn btn-sm" href="workbench.html?case_id='
+            + encodeURIComponent(c.case_id) + '">打开工作台</a></td>'
+            + "</tr>";
+        }
+        body.innerHTML = html;
+      });
+    });
+  }
+
+  function initWorkbenchPage() {
+    var host = document.getElementById("wb-real");
+    if (!host) { return; }
+    var wanted = new URLSearchParams(window.location.search).get("case_id") || "";
+    FG.get("/api/session").then(function (session) {
+      if (!session) { window.location.href = "login.html"; return; }
+      var pick = function (cases) {
+        var list = cases || [];
+        if (!list.length) { return null; }
+        if (wanted) {
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].case_id === wanted) { return list[i]; }
+          }
+        }
+        return list[0];
+      };
+      return FG.get("/api/cases").then(function (data) {
+        var target = pick((data || {}).cases);
+        if (!target) {
+          host.innerHTML = '<p class="muted">库里还没有案件。先跑 '
+            + "<code>python scripts/demo_sign_flow.py</code> 造一件，"
+            + "再回来刷新。</p>";
+          return;
+        }
+        var id = encodeURIComponent(target.case_id);
+        return Promise.all([
+          FG.get("/api/cases/" + id),
+          FG.get("/api/cases/" + id + "/signatures")
+        ]).then(function (both) {
+          var detail = both[0] || {};
+          var signatures = both[1] || {};
+          var gates = signatures.gates || {};
+          var gateHtml = "";
+          var ids = Object.keys(gates).sort();
+          for (var g = 0; g < ids.length; g++) {
+            var rec = gates[ids[g]];
+            gateHtml += "<tr>"
+              + "<td>" + FG.esc(ids[g]) + "</td>"
+              + "<td>" + FG.esc(rec.state) + "</td>"
+              + "<td>" + FG.esc(rec.signed_by || "—") + "</td>"
+              + "<td>" + FG.esc(rec.signed_at || "—") + "</td>"
+              + "<td>" + (rec.signed_with_identity_token ? "已核验" : "未核验") + "</td>"
+              + "</tr>";
+          }
+          var opinions = detail.opinions || [];
+          var opHtml = "";
+          for (var o = 0; o < opinions.length; o++) {
+            var op = opinions[o];
+            opHtml += "<tr>"
+              + "<td>" + FG.esc(op.rule_id) + "</td>"
+              + '<td class="mono">' + FG.esc(op.rule_version) + "</td>"
+              + "<td>" + FG.esc(op.severity) + "</td>"
+              + "<td>" + FG.esc((op.fact_refs || []).join("、")) + "</td>"
+              + "</tr>";
+          }
+          var coverage = detail.coverage || {};
+          host.innerHTML = ""
+            + '<div class="card-head"><h2 class="card-title">真实案件（只读 API）</h2>'
+            + '<span class="muted">' + FG.esc(detail.case_id || target.case_id) + "</span></div>"
+            + '<div class="table-wrap"><table><thead><tr>'
+            + "<th>字段</th><th>值</th></tr></thead><tbody>"
+            + "<tr><td>产品 / 机构</td><td>" + FG.esc(detail.product_type) + " / "
+            + FG.esc(detail.org_level) + "</td></tr>"
+            + '<tr><td>业务发生日</td><td class="mono">' + FG.esc(detail.business_date) + "</td></tr>"
+            + "<tr><td>阶段</td><td>" + FG.esc(FG.stage(detail.stage)) + "</td></tr>"
+            + "<tr><td>覆盖度（已判定/不适用/未判定）</td><td class=\"mono\">"
+            + FG.esc(coverage.judged) + " / " + FG.esc(coverage.not_applicable) + " / "
+            + FG.esc(coverage.unresolved) + "</td></tr>"
+            + "</tbody></table></div>"
+            + '<div class="table-wrap" style="margin-top:var(--space-md)"><table><thead><tr>'
+            + "<th>规则</th><th>版本</th><th>严重度</th><th>引用事实</th></tr></thead><tbody>"
+            + (opHtml || '<tr><td colspan="4" class="muted">该案暂无意见</td></tr>')
+            + "</tbody></table></div>"
+            + '<div class="table-wrap" style="margin-top:var(--space-md)"><table><thead><tr>'
+            + "<th>闸门</th><th>状态</th><th>签核人</th><th>时间</th><th>身份核验</th>"
+            + "</tr></thead><tbody>"
+            + (gateHtml || '<tr><td colspan="5" class="muted">暂无签核留痕</td></tr>')
+            + "</tbody></table></div>";
+        });
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     /* 先按「未登录」处理：签核按钮默认禁用（fail-closed）；
        拿到服务端会话后再按岗位放开。 */
@@ -285,6 +439,9 @@
       initUser(session);
       applyGateQualification(session);
     });
+    var page = document.body.getAttribute("data-page") || "";
+    if (page === "cases") { initCasesPage(); }
+    if (page === "workbench") { initWorkbenchPage(); }
     tickTimers();
     initFilter();
     initActions();

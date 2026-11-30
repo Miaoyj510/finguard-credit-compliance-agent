@@ -62,6 +62,8 @@ def _factset() -> FactSet:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="端到端签核演示")
     parser.add_argument("--json", action="store_true", help="额外打印落库摘要")
+    parser.add_argument("--db", default=os.path.join(ROOT, "data", "finguard.db"),
+                        help="落库路径（文件库——界面与只读 API 才能读到）")
     args = parser.parse_args(argv)
 
     print("=" * 74)
@@ -135,7 +137,7 @@ def main(argv=None) -> int:
     print("    身份经服务端校验：%s" % gate.signed_with_identity_token)
 
     # 5) 落库：案件 + L4 + L5（切片 6 / 9.0 / 本切片）
-    repository = Repository(":memory:")
+    repository = Repository(args.db)
     event_log = SqliteEventLog(repository)
     # 案件行先落：事件表对案件表有外键（库级约束），顺序反了写不进去
     repository.save_case(
@@ -178,7 +180,12 @@ def main(argv=None) -> int:
     if args.json:
         print("\n【落库摘要】%s" % json.dumps(summary, ensure_ascii=False))
     print("\n" + "=" * 74)
-    print("全链跑通：规则 → 判定 → 意见 → 签核（带令牌）→ 落库 → 回放 → API 读第五层")
+    print("落库路径：%s" % args.db)
+    print("用本地 API 看界面：")
+    print("  FINGUARD_IDENTITY_DB=data/identity.db")
+    print("  FINGUARD_DB_PATH=%s" % args.db)
+    print("  python -m finguard.api")
+    print("  然后打开 http://127.0.0.1:8765/ （先在 /login.html 用演示账号登录）")
     print("=" * 74)
     return 0
 

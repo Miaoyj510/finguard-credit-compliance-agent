@@ -1,0 +1,55 @@
+# FinGuard · postgres 契约验证用编排（切片 9.8 · 生产形态存储）
+#
+# 为什么**单独一个文件**：
+#   · docker-compose.yml 是**本地演示形态**（只起 api，SQLite + 命名卷），
+#     它的内容被部署评审逐条断言过（test_deploy.py），改它要重新担风险；
+#   · postgres 是**生产形态存储**，演示形态用不到，混在一起会让
+#     「演示编排 = 生产编排」这个误解更容易发生；
+#   · postgres 依赖是**可选的**（缺 psycopg 时本项目照常跑），
+#     所以它必须**按需启动**，不能进默认编排。
+#
+# 启动：
+#   docker compose -f docker-compose.pg.yml up -d
+#   FINGUARD_TEST_PG_DSN=postgresql://finguard:finguard@127.0.0.1:55432/finguard \
+#       python scripts/verify.py --suite storage
+#
+# ⚠ 这里的口令是**本地一次性开发口令**，只对本机回环地址开放。
+#   生产形态的凭据由部署环境注入，不进编排文件、不进镜像、不进日志。
+
+name: finguard-pg
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: finguard-pg
+    environment:
+      POSTGRES_DB: finguard
+      POSTGRES_USER: finguard
+      POSTGRES_PASSWORD: finguard
+      # 演示用的中文排序规则差异不影响本项目（全部按显式列排序）。
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    ports:
+      - "127.0.0.1:${FINGUARD_PG_PORT:-55432}:5432"
+    volumes:
+      - finguard-pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - pg_isready
+        - -U
+        - finguard
+        - -d
+        - finguard
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    # 本机 16GB / 无 GPU 的演示机，postgres 也要有上限——
+    # 不设上限的话它会按宿主机内存分配策略吃满。
+    mem_limit: 512m
+    cpus: 1.0
+
+volumes:
+  finguard-pgdata:
+    name: ${FINGUARD_PROJECT:-finguard-dev}-pgdata

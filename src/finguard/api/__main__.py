@@ -8,7 +8,8 @@
 
     FINGUARD_API_HOST   监听地址（容器内 0.0.0.0，本地 127.0.0.1）
     FINGUARD_API_PORT   监听端口（默认 8765）
-    FINGUARD_DB_PATH    SQLite 落库路径（容器内 /app/data/finguard.db）
+    FINGUARD_DB_PATH    落库目标：SQLite 路径（容器内 /app/data/finguard.db）
+                        或 postgres DSN（postgresql://…，切片 9.8 生产形态）
     FINGUARD_IDENTITY_DB  身份库路径（**给了才接入身份服务**）
     FINGUARD_REQUIRE_AUTH  是否要求会话（默认 1；身份库未配置时忽略）
 
@@ -23,18 +24,19 @@ import sys
 import threading
 from typing import Any, Dict, Optional
 
-from ..storage.persistence import Repository
+from ..storage.factory import backend_of, open_repository
 from .server import ApiApp, make_server
 
 __all__ = ["main", "build_app"]
 
 
 def build_app(db_path: str) -> ApiApp:
-    """按落库路径构造应用（目录不存在则创建）。"""
-    directory = os.path.dirname(os.path.abspath(db_path))
-    if directory and not os.path.isdir(directory):
-        os.makedirs(directory, exist_ok=True)
-    return ApiApp(Repository(db_path))
+    """按落库目标构造应用。
+
+    ``db_path`` 既可以是 SQLite 路径，也可以是 postgres DSN
+    （切片 9.8：生产形态换库只改**这一处**，其余代码零改动）。
+    """
+    return ApiApp(open_repository(db_path))
 
 
 _REPO_ROOT = os.path.dirname(  # .../src/finguard/api -> 仓库根
@@ -130,8 +132,9 @@ def main(argv: Optional[Any] = None) -> int:
             % (env_name, deploy_mode, host, port, db_path))
     else:
         sys.stderr.write(
-            "finguard-api 启动：env=%s mode=%s host=%s port=%d db=%s 鉴权=%s 静态页=%s\n"
-            % (env_name, deploy_mode, host, port, db_path,
+            "finguard-api 启动：env=%s mode=%s host=%s port=%d db=%s"
+            "（后端=%s） 鉴权=%s 静态页=%s\n"
+            % (env_name, deploy_mode, host, port, db_path, backend_of(db_path),
                "开" if require_auth else "关", web_dir or "无"))
     sys.stderr.flush()
     try:

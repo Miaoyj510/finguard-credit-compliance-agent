@@ -48,6 +48,7 @@ __all__ = [
     "Repository",
     "SqliteEventLog",
     "SCHEMA",
+    "anchor_proof",
     "utc_now",
 ]
 
@@ -174,6 +175,24 @@ BEGIN
     SELECT RAISE(ABORT, 'dossier_layer_revisions 只追加：DELETE 被拒绝（评审 9.5）');
 END;
 """
+
+
+def anchor_proof(key: str, seq: int, digest: str) -> str:
+    """链头证明（切片 9.5）。
+
+    ``proof = HMAC(key, "anchor|seq|hash")``——把「链已启用密钥」这个事实
+    本身绑到密钥上：没有密钥写不出合法 proof，改锚点必须同时改 proof。
+    无密钥时返回空串（兼容 9.5 之前的旧链）。
+
+    **提取成模块函数**（切片 9.8）：SQLite 与 postgres 两个适配器共用同一份
+    计算口径，避免「两个后端算出两种 proof」这种最难查的偏差。
+    """
+    if not key:
+        return ""
+    return "anchor:" + hmac.new(
+        key.encode("utf-8"),
+        ("anchor|%d|%s" % (seq, digest)).encode("utf-8"),
+        hashlib.sha256).hexdigest()
 
 
 def utc_now() -> str:
@@ -307,12 +326,7 @@ class Repository:
         body = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
         # 锚点证明：有密钥时对 "anchor|seq|hash" 做 HMAC——让「链头在哪」
         # 这个事实也绑到密钥上（评审 9.5）。无密钥时 proof 为空（旧 sha256 链）。
-        proof = ""
-        if key:
-            proof = "anchor:" + hmac.new(
-                key.encode("utf-8"),
-                ("anchor|%d|%s" % (seq, digest)).encode("utf-8"),
-                hashlib.sha256).hexdigest()
+        proof = anchor_proof(key, seq, digest)
         with self._conn:
             self._conn.execute(
                 "INSERT INTO events (seq, case_id, kind, at, payload, prev_hash, hash)"
@@ -684,10 +698,9 @@ class SqliteEventLog:
                     False, anchor["seq"],
                     "锚点带链头证明（keyed 链），但校验未提供密钥——验不过")
             if proof and use_key:
-                expect = "anchor:" + hmac.new(
-                    use_key.encode("utf-8"),
-                    ("anchor|%d|%s" % (anchor["seq"], anchor["hash"])).encode("utf-8"),
-                    hashlib.sha256).hexdigest()
+                # 期望值走**同一个** anchor_proof（切片 9.8）：验链与写链
+                # 若各算各的，两个后端就会算出两种 proof——最难查的那种偏差。
+                expect = anchor_proof(use_key, int(anchor["seq"]), anchor["hash"])
                 if not hmac.compare_digest(proof, expect):
                     return ChainVerification(
                         False, anchor["seq"], "锚点证明与密钥不符——链头被改写")

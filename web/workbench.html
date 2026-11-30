@@ -6,7 +6,7 @@
 <title>审查意见工作台 · FinGuard</title>
 <link rel="stylesheet" href="assets/app.css">
 </head>
-<body>
+<body data-page="workbench">
 <div class="app-shell">
   <aside class="side">
     <div class="brand"><span class="brand-mark">FG</span><span class="brand-name">FinGuard</span></div>
@@ -29,9 +29,19 @@
     </div>
 
     <!-- 案件头 -->
-    <section class="card" aria-labelledby="case-head">
+        <section class="card" aria-labelledby="wb-real-head">
       <div class="card-head">
-        <h2 id="case-head" class="card-title">案件信息</h2>
+        <h2 id="wb-real-head" class="card-title">真实案件（只读 API）</h2>
+        <span class="muted">案件 / 意见 / 闸门签核留痕，均来自服务端</span>
+      </div>
+      <div id="wb-real">
+        <p class="muted">正在读取…</p>
+      </div>
+    </section>
+
+<section class="card" aria-labelledby="case-head">
+      <div class="card-head">
+        <h2 id="case-head" class="card-title">界面示意（不含真实案件数据）· 案件信息</h2>
         <span class="badge badge-primary">状态：审查意见成稿</span>
       </div>
       <dl class="kv">
