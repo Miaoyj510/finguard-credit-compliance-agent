@@ -11,9 +11,37 @@ __pycache__/
 !.env.example
 
 # 本地数据与产出
+# 陷阱件真值（切片 9.6）：**不入库**——由非标注方（仲裁人 / 评审方）持有，
+# 实现方是生成方，不参与陷阱件标注（B1-005 同一条教训）。
+data/gold/*/_secret/
+data/*.db
+data/*.db-wal
+data/*.db-shm
 data/out/
 data/tmp/
 *.log
+
+# 外部数据集原始件（切片 6.5）：体积大且可由 scripts/fetch_datasets.py 复拉，
+# 仓库里只保留 manifest（含 SHA256）、校准结果与映射表。
+data/external/_raw/
+
+# 主备演练的**数据库备份原始件**（切片 10.1）：含库内容，**一律不入库**——
+# 演练结论进 docs/reports/，原始备份留在本机。
+data/dr_backup/
+
+# 评测报告产出（切片 8.1）：每次跑批生成的 JSON 存档不入库，
+# 结论以 docs/ROADMAP.md 与 docs/HANDOFF.md 的记录为准，避免仓库被产出文件淹没。
+reports/
+
+# ⚠ **但 `docs/reports/` 要入库**（切片 10.1）：那里的压测报告、灰度与主备
+#   演练记录、判别力检查，是 GATE-8 几项 manual 前提的**证据**——
+#   证据不入库，评审方就没法复核，就只能靠口头声明。
+#   上面 `reports/` 会连它一起排除（模式不含前导斜杠 → 任意层级同名目录），
+#   所以这里显式重新纳入。
+!docs/reports/
+
+# 部署记录（切片 9.1）：本机产物，不入库；结论以 docs/HANDOFF.md 为准
+deployments/
 
 # worktree（独立工作目录，不入库）
 .worktrees/

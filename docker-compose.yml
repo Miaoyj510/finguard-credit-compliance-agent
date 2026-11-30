@@ -1,0 +1,55 @@
+# FinGuard · 本地演示形态编排（PRD 7.6.3 / 7.7.1）
+#
+# 形态说明（重要，别当成生产编排看）：
+# · 本文件是**本地演示形态**：只起 api 一个服务，落库用 SQLite + 命名卷；
+# · PRD 7.6.3 列的完整形态（web / api / worker / postgres / redis / ocr）
+#   属**生产形态**，需要 pgvector、Celery、真实鉴权与压测后才能上，本切片不做；
+# · 三套环境用**不同的 compose project 名 + 不同的卷**，因此互不共享数据
+#   （PRD 7.7.1「不共享数据库实例、不共享对象存储桶、不共享密钥、不共享配额」）；
+# · 密钥**不在本文件里**：只通过 env_file 注入，且 env 文件里只有非密钥配置。
+
+name: finguard
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: finguard/api:${FINGUARD_TAG:-dev}
+    env_file:
+      # 评审 9.1 修正：此前写死 `${FINGUARD_ENV_FILE:-deploy/env/dev.env}` 而
+      # FINGUARD_ENV_FILE 全仓库无人设置——三套环境的容器**永远吃到 dev.env**，
+      # 模型档位/环境名在运行时串环境。跟着 FINGUARD_ENV 走才是机制。
+      - deploy/env/${FINGUARD_ENV:-dev}.env
+    environment:
+      FINGUARD_ENV: ${FINGUARD_ENV:-dev}
+      # 本编排是本地演示形态（只读 API 无鉴权）。prod 环境用它起服务会被
+      # 入口直接拒绝（__main__.startup_block_reason），改这里不叫部署。
+      FINGUARD_DEPLOY_MODE: demo
+      FINGUARD_API_HOST: 0.0.0.0
+      FINGUARD_API_PORT: 8765
+      FINGUARD_DB_PATH: /app/data/finguard.db
+    ports:
+      - "127.0.0.1:${FINGUARD_HOST_PORT:-8765}:8765"
+    volumes:
+      - finguard-data:/app/data
+    restart: unless-stopped
+    stop_grace_period: 10s
+    # 资源上限（PRD 7.6.3 的 api 档位是 1C / 1.2GB；本地演示形态只有 api 一个
+    # 服务，取 768MB 足够——完整形态的资源预算见 PRD 7.6.3）
+    mem_limit: 768m
+    cpus: 1.0
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=2).status==200 else 1)"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  finguard-data:
+    name: ${FINGUARD_PROJECT:-finguard-dev}-data

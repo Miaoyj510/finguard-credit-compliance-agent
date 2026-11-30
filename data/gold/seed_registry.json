@@ -1,0 +1,37 @@
+{
+  "used": [
+    {
+      "prefix": "FG-G",
+      "seed": 20261128,
+      "count": 30,
+      "generated_at": "登记于评审 9.6（追溯，data/gold/pack/）"
+    },
+    {
+      "prefix": "FG-C",
+      "seed": 20261129,
+      "count": 5,
+      "generated_at": "登记于评审 9.6（追溯，pack-b 头段）",
+      "note": "与 FG-G 段重叠 5 件（B1-005 污染处置的遗留缺陷，一并披露）"
+    },
+    {
+      "prefix": "FG-B",
+      "seed": 20261201,
+      "count": 30,
+      "generated_at": "登记于评审 9.6（追溯，data/gold/pack-b/）"
+    },
+    {
+      "prefix": "FG-D",
+      "seed": 20261211,
+      "count": 200,
+      "generated_at": "2026-11-29T15:31:11",
+      "note": "⚠ 本批作废（评审 9.6 B1-007：与 FG-B 段重叠 20 件，内容逐字段相同）——已由 seed 20261601 的批次替换；**本 seed 区间已烧**，不得再用"
+    },
+    {
+      "prefix": "FG-D",
+      "seed": 20261601,
+      "count": 200,
+      "generated_at": "2026-11-29T22:58:22"
+    }
+  ],
+  "note": "seed 区间登记表（协议 v1.2 §7 / 评审 8.3）：case_seed = seed + index，区间重叠会产出内容相同、号段不同的案件，盲性不成立。历史批次由评审 9.6 补登记——FG-D 与 pack-b 主段重叠 20 件为已披露缺陷（B1-007）。"
+}

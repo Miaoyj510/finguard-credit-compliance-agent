@@ -1,0 +1,26 @@
+{
+  "batch_seed_range": [
+    20261601,
+    20261800
+  ],
+  "count": 200,
+  "generated_at": "2026-11-29T22:58:22",
+  "limitation": "本批含四类陷阱件各 ≥2（协议 v1.2 §10），识读率与适用性认同率具备**双向判别力**；陷阱件的判分须用 `_secret/trap_truth.jsonl`。",
+  "prefix": "FG-D",
+  "seed": 20261601,
+  "shards": {
+    "W2": 40,
+    "W3": 40,
+    "W4": 60,
+    "W5": 30
+  },
+  "split": "任务包（materials）与技术真值（truth）分离；裁判只读任务包",
+  "trap_counts": {
+    "双路矛盾件": 2,
+    "版本歧义件": 2,
+    "缺要素件": 2,
+    "错适用件": 2
+  },
+  "trap_truth_note": "陷阱件真值**不入库**（`_secret/` 在 .gitignore 里），由非标注方（仲裁人 / 评审方）持有；实现方是生成方，**不参与**陷阱件标注。",
+  "trap_truth_path": "_secret/trap_truth.jsonl"
+}
